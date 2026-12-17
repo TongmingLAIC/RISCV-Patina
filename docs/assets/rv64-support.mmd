@@ -1,0 +1,17 @@
+flowchart TB
+    accTitle: Porting boundaries and inputs to Patina RV64
+    L["Earlier Loader<br/>Core PE, HOBs, FV and DTB"]
+    P["Platform adapter<br/>Console, layout and board policy"]
+    E["Platform EFI entry<br/>LP64  ·  one physical HOB pointer"]
+    C["Shared Patina core<br/>Memory, dispatch, protocols and images"]
+    A["RV64 port<br/>CPU, traps, timer and Sv39"]
+    D["EFI drivers<br/>Platform and EDK II providers"]
+    S["S-mode platform services<br/>CSRs and SBI calls"]
+    R["UEFI interfaces<br/>Boot options and runtime devices"]
+    L -->|Transfer| E
+    P -->|Configure| E
+    E -->|Core::entry_point| C
+    C -->|CPU hooks| A
+    C -->|PI dispatch| D
+    A --> S
+    D --> R

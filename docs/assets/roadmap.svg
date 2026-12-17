@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="443" viewBox="0 0 620 443" role="img" aria-labelledby="title">
+<title id="title">Planned work</title>
+<defs><marker id="tip" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4.5 0 9Z" fill="#111"/></marker></defs>
+<rect width="620" height="443" rx="12" fill="white"/>
+<g font-family="DejaVu Sans, sans-serif" text-anchor="middle" fill="#111">
+<rect x="22" y="18" width="576" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="310.0" y="49" font-size="20" font-weight="700" fill="#111">Stabilize the CPU port</text>
+<text x="310.0" y="76" font-size="18" font-weight="400" fill="#111">Traps, timers, paging and memory services</text>
+<rect x="22" y="128" width="576" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="310.0" y="159" font-size="20" font-weight="700" fill="#111">Separate platform policy</text>
+<text x="310.0" y="186" font-size="18" font-weight="400" fill="#111">Replace fixed device and memory assumptions</text>
+<path d="M310 94 V127" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="22" y="238" width="576" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="310.0" y="269" font-size="20" font-weight="700" fill="#111">Test more configurations</text>
+<text x="310.0" y="296" font-size="18" font-weight="400" fill="#111">UEFI services, drivers, other platforms and CI</text>
+<path d="M310 204 V237" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="22" y="348" width="576" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="310.0" y="379" font-size="20" font-weight="700" fill="#111">Work with upstream</text>
+<text x="310.0" y="406" font-size="18" font-weight="400" fill="#111">Rebase, retest and propose focused changes</text>
+<path d="M310 314 V347" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+</g></svg>

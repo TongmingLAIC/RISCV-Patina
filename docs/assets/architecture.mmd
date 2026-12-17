@@ -1,0 +1,16 @@
+flowchart TB
+    accTitle: How DXE services and drivers fit together
+    C["Patina DXE Core<br/>HOB processing, GCD and system tables"]
+    N["Component dispatcher<br/>Typed services and configuration"]
+    P["PI dispatcher<br/>FV files and dependency expressions"]
+    R["Native Rust components<br/>SystemTableChecksumInstaller"]
+    E["EFI drivers<br/>EDK II Metronome and BdsDxe"]
+    I["EFI protocol database<br/>Install, locate and notify"]
+    U["UEFI system table<br/>Boot Services and selected Runtime Services"]
+    C -->|Register| N
+    C -->|Discover| P
+    N --> R
+    P --> E
+    R -->|Subscribe| I
+    E -->|Publish| I
+    I -->|Update CRC32| U
