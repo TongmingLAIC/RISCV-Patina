@@ -89,6 +89,10 @@
 
 ### 致谢与许可
 
-本项目自主开发的代码及文档采用 [Apache License 2.0](LICENSE) 开源许可证，除非另有明确说明。
+### 致谢与许可
 
-第三方组件的版权及许可遵循各自上游项目的声明，包括 Patina 的 Apache-2.0、RustSBI 的 MulanPSL-2.0 或 MIT、OpenSBI 的 BSD-2-Clause，以及 EDK II 的 BSD-2-Clause-Patent 和逐文件许可条款。
+本项目基于 [OpenDevicePartnership/Patina](https://github.com/OpenDevicePartnership/patina) 开发，沿用上游的 [Apache License 2.0](LICENSE) 开源许可证。本项目新增的 RISC-V 架构适配代码及相关文档同样采用 Apache-2.0 许可证，除非另有明确说明。
+
+上游代码版权归 Microsoft Corporation 及其他上游贡献者所有，详见各源文件。
+
+[EDK II](https://github.com/tianocore/edk2) 保留 BSD-2-Clause-Patent 和逐文件许可条款。参考平台还使用 QEMU、RustSBI、OpenSBI、Linux 和 BusyBox 等开源项目，相关组件均遵循各自的版权声明及开源许可证。
