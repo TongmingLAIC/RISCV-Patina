@@ -89,6 +89,6 @@
 
 ### 致谢与许可
 
-[OpenDevicePartnership/Patina](https://github.com/OpenDevicePartnership/patina) 采用 Apache-2.0。版权归 Microsoft Corporation 及其他上游贡献者，详见各源文件。[EDK II](https://github.com/tianocore/edk2) 保留 BSD-2-Clause-Patent 和逐文件许可。参考平台还使用 [QEMU](https://www.qemu.org/)、[RustSBI](https://github.com/rustsbi/rustsbi)、[OpenSBI](https://github.com/riscv-software-src/opensbi)、[Linux](https://www.kernel.org/) 和 [BusyBox](https://busybox.net/)。
+本项目自主开发的代码及文档采用 [Apache License 2.0](LICENSE) 开源许可证，除非另有明确说明。
 
-上游声明继续适用。
+第三方组件的版权及许可遵循各自上游项目的声明，包括 Patina 的 Apache-2.0、RustSBI 的 MulanPSL-2.0 或 MIT、OpenSBI 的 BSD-2-Clause，以及 EDK II 的 BSD-2-Clause-Patent 和逐文件许可条款。
