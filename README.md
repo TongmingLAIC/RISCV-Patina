@@ -87,8 +87,12 @@ We plan to extend exception and paging tests, move platform choices behind expli
 
 Start with a single boundary such as CPU context, HOB layout or an EFI protocol. Describe the upstream base, target, platform assumptions, expected behavior and a minimal test. Distinguish host tests, successful compilation and actual guest or board runs. Keep platform policy separate from reusable Core changes. For upstream proposals, follow Patina's contribution and human review guidelines.
 
-### Acknowledgements and licensing
+## License
 
-[OpenDevicePartnership/Patina](https://github.com/OpenDevicePartnership/patina) is licensed under Apache-2.0. Copyright © Microsoft Corporation and other upstream contributors, as identified in the source files. [EDK II](https://github.com/tianocore/edk2) retains its BSD-2-Clause-Patent and per-file terms. The reference platform also uses [QEMU](https://www.qemu.org/), [RustSBI](https://github.com/rustsbi/rustsbi), [OpenSBI](https://github.com/riscv-software-src/opensbi), [Linux](https://www.kernel.org/) and [BusyBox](https://busybox.net/). 
+Unless otherwise stated, the original code and documentation
+of this project are licensed under the Apache License 2.0.
 
-Upstream notices continue to apply. 
+See [LICENSE](LICENSE) for details.
+
+Third-party components, including RustSBI, OpenSBI, Patina, EDK II and Linux, remain subject to their respective licenses and copyright notices.
+
