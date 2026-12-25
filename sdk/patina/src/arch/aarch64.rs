@@ -184,17 +184,7 @@ impl super::CacheMgmt for AArch64 {
     }
 
     fn cache_writeback_granule() -> u32 {
-        let ctr_el0 = read_sysreg!(ctr_el0);
-
-        // CWG (Cache Writeback Granule): CTR_EL0 bits [27:24]
-        let cwg = ((ctr_el0 >> 24) & 0xF) as u32;
-
-        // CWG is Log2 of the max size in words
-        if cwg > 0 {
-            4 << cwg
-        } else {
-            crate::base::SIZE_2KB as u32 // Default to 2K if register contains 0 per Armv8-A spec
-        }
+        super::cache::aarch64_writeback_granule(read_sysreg!(ctr_el0))
     }
 }
 

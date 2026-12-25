@@ -17,6 +17,11 @@ use crate::{arch::with_interrupts_disabled, base::error::EfiError, peripheral::s
 ///
 /// This structure makes the assumption that except for error scenarios, that serial port implementations will not be
 /// reentrant. Otherwise, spurious errors may be observed.
+///
+/// RV64 requires admitted Early or Installed services before use. Before installation, Early requires
+/// masked interrupts and no locally enabled sources. Once Installed publication starts, only its
+/// validated owner is used; incomplete publication returns `NotReady` and owner errors are propagated.
+/// Admission failures do not invoke the serial device and must not be logged through the same unready port.
 pub struct SharedSerial<T: SerialIO> {
     serial: Mutex<T>,
     /// When `true`, acquisition blocks (spins) until the port is free instead of failing
@@ -66,7 +71,7 @@ impl<T: SerialIO> SharedSerial<T> {
             let mut serial = self.acquire()?;
             serial.init();
             Ok(())
-        })
+        })?
     }
 
     /// Write a buffer to the serial port.
@@ -75,7 +80,7 @@ impl<T: SerialIO> SharedSerial<T> {
             let mut serial = self.acquire()?;
             serial.write(buffer);
             Ok(())
-        })
+        })?
     }
 
     /// Read a byte from the serial port, blocking until a byte is available.
@@ -86,7 +91,7 @@ impl<T: SerialIO> SharedSerial<T> {
         with_interrupts_disabled(|| {
             let mut serial = self.acquire()?;
             Ok(serial.read())
-        })
+        })?
     }
 
     /// Try to read a byte from the serial port, returning `None` if no byte is available.
@@ -94,7 +99,7 @@ impl<T: SerialIO> SharedSerial<T> {
         with_interrupts_disabled(|| {
             let mut serial = self.acquire()?;
             Ok(serial.try_read())
-        })
+        })?
     }
 }
 
