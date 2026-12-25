@@ -704,7 +704,17 @@ impl SpinLockedEventDb {
     ///
     /// Returns `efi::Status::INVALID_PARAMETER` if incorrect parameters are given.
     pub fn close_event(&self, event: efi::Event) -> Result<(), EfiError> {
-        self.lock().close_event(event)
+        // CloseEvent is callable at <= NOTIFY. Keep notifications masked until
+        // both databases reflect the logical close (UEFI 2.11, section 7.1.3).
+        // Release the HIGH_LEVEL EventLock before taking the NOTIFY ProtocolLock;
+        // never lower TPL or dispatch a normal callback while holding either lock.
+        let old_tpl = crate::events::raise_tpl(efi::TPL_NOTIFY);
+        let result = self.lock().close_event(event);
+        if result.is_ok() {
+            crate::protocols::PROTOCOL_DB.unregister_protocol_notify_event(event);
+        }
+        crate::events::restore_tpl(old_tpl);
+        result
     }
 
     /// Marks an event as signaled, and queues it for dispatch if it is of type `NotifySignalEvent`
@@ -780,11 +790,38 @@ impl SpinLockedEventDb {
     /// Returns `efi::Status::INVALID_PARAMETER` if incorrect parameters are given.
     pub fn read_and_clear_signaled(&self, event: efi::Event) -> Result<bool, EfiError> {
         let mut event_db = self.lock();
-        let signaled = event_db.is_signaled(event);
-        if signaled {
-            event_db.clear_signal(event)?;
-        }
+        let event = event_db.events.get_mut(&(event as usize)).ok_or(EfiError::InvalidParameter)?;
+        let signaled = event.signaled;
+        event.signaled = false;
         Ok(signaled)
+    }
+
+    /// Checks the real wait state without consuming signals or dispatching callbacks.
+    ///
+    /// The caller must hold `TPL_HIGH_LEVEL` across this check, lock release and the
+    /// architecture's masked sleep handoff. Use the inner guard directly: `EventGuard`'s
+    /// deferred-signal drain can change state during Drop, after the observation.
+    /// Pending signals and notifications instead force a normal `CheckEvent` rescan.
+    #[cfg(any(target_arch = "riscv64", test))]
+    pub(crate) fn wait_has_pending(&self, mut events: impl Iterator<Item = efi::Event>) -> bool {
+        let event_db = self.inner.lock();
+        !self.pending_signals.lock().is_empty()
+            || !event_db.pending_notifies.is_empty()
+            || events.any(|event| {
+                event_db
+                    .events
+                    .get(&(event as usize))
+                    .is_none_or(|event| event.signaled || event.event_type.is_notify_signal())
+            })
+    }
+
+    /// Observes both queues without dispatching on guard release. A held lock
+    /// cannot prove completion. The caller holds `TPL_HIGH_LEVEL` and separately
+    /// accounts for dequeued callbacks that have not returned.
+    pub(crate) fn notifications_complete(&self) -> bool {
+        let Some(events) = self.inner.try_lock() else { return false };
+        let Some(signals) = self.pending_signals.try_lock() else { return false };
+        events.pending_notifies.is_empty() && signals.is_empty()
     }
 
     /// Queues the notify for the given event.
@@ -884,6 +921,21 @@ mod tests {
             f();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn read_and_clear_rejects_closed_event_and_consumes_timer_signal() {
+        with_locked_state(|| {
+            let db = SpinLockedEventDb::new();
+            let event = db.create_event(efi::EVT_TIMER, efi::TPL_APPLICATION, None, None, None).unwrap();
+            assert_eq!(db.read_and_clear_signaled(event), Ok(false));
+            db.set_timer(event, TimerDelay::Relative, Some(10), None).unwrap();
+            db.timer_tick(10);
+            assert_eq!(db.read_and_clear_signaled(event), Ok(true));
+            assert_eq!(db.read_and_clear_signaled(event), Ok(false));
+            db.close_event(event).unwrap();
+            assert_eq!(db.read_and_clear_signaled(event), Err(EfiError::InvalidParameter));
+        });
     }
 
     #[test]
@@ -2048,6 +2100,29 @@ mod tests {
             SPIN_LOCKED_EVENT_DB.timer_tick(0x1000);
             let event_iter = iter::from_fn(|| SPIN_LOCKED_EVENT_DB.consume_next_event_notify(efi::TPL_APPLICATION));
             assert_eq!(event_iter.count(), 0);
+        });
+    }
+    #[test]
+    fn ebs_completion_rejects_held_locks_and_deferred_signals() {
+        with_locked_state(|| {
+            let db = SpinLockedEventDb::new();
+            let old = crate::events::raise_tpl(efi::TPL_HIGH_LEVEL);
+            assert!(db.notifications_complete());
+            {
+                let guard = db.inner.lock();
+                assert!(!db.notifications_complete());
+                db.pending_signals.lock().push(PendingSignals::Group(efi::EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES));
+                drop(guard);
+            }
+            assert!(!db.notifications_complete());
+            drop(db.lock());
+            assert!(db.notifications_complete());
+            {
+                let signals = db.pending_signals.lock();
+                assert!(!db.notifications_complete());
+                drop(signals);
+            }
+            crate::events::restore_tpl(old);
         });
     }
 }

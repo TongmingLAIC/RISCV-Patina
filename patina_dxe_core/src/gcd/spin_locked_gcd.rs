@@ -22,7 +22,7 @@ use io_gcd::IoGCD;
 #[cfg(any(test, feature = "confidential_compute"))]
 use paging::AliasedMapping;
 pub(crate) use paging::PagingAllocator;
-use patina::{DEFAULT_CACHE_ATTR, crc32, error::EfiError, log_debug_assert};
+use patina::{DEFAULT_CACHE_ATTR, error::EfiError, log_debug_assert};
 
 use patina::standard::efi;
 use patina::{
@@ -214,11 +214,39 @@ type GcdAllocateFn = fn(
 type GcdFreeFn =
     fn(gcd: &mut GCD, base_address: usize, len: usize, transition: MemoryStateTransition) -> Result<(), EfiError>;
 
+/// Version and freeze state protected by the same lock as the memory descriptors.
+/// Exhaustion is sticky: no previously issued UINTN key can become valid again.
+#[derive(Debug)]
+struct EfiMemoryMapState {
+    generation: Option<usize>,
+    issued_key: Option<usize>,
+    frozen: bool,
+}
+
+impl EfiMemoryMapState {
+    const fn new() -> Self {
+        Self { generation: Some(1), issued_key: None, frozen: false }
+    }
+
+    fn changed(&mut self) {
+        self.generation = self.generation.and_then(|key| key.checked_add(1));
+    }
+
+    fn validate(&self, key: usize) -> Result<(), EfiError> {
+        if self.generation == Some(key) && self.issued_key == Some(key) {
+            Ok(())
+        } else {
+            Err(EfiError::InvalidParameter)
+        }
+    }
+}
+
 #[allow(clippy::upper_case_acronyms)]
 //The Global Coherency Domain (GCD) Services are used to manage the memory resources visible to the boot processor.
 struct GCD {
     maximum_address: usize,
     memory_blocks: Rbt<'static, MemoryBlock>,
+    efi_memory_map: EfiMemoryMapState,
     allocate_memory_space_fn: GcdAllocateFn,
     free_memory_space_fn: GcdFreeFn,
     /// Whether to prioritize 32-bit memory allocations
@@ -250,6 +278,7 @@ impl GCD {
         assert!(processor_address_bits > 0);
         Self {
             memory_blocks: Rbt::new(),
+            efi_memory_map: EfiMemoryMapState::new(),
             maximum_address: 1 << processor_address_bits,
             allocate_memory_space_fn: Self::allocate_memory_space_internal,
             free_memory_space_fn: Self::free_memory_space,
@@ -258,12 +287,14 @@ impl GCD {
     }
 
     pub fn lock_memory_space(&mut self) {
+        self.efi_memory_map.frozen = true;
         self.allocate_memory_space_fn = Self::allocate_memory_space_null;
         self.free_memory_space_fn = Self::free_memory_space_null;
         log::info!("Disallowing alloc/free during ExitBootServices.");
     }
 
     pub fn unlock_memory_space(&mut self) {
+        self.efi_memory_map.frozen = false;
         self.allocate_memory_space_fn = Self::allocate_memory_space_internal;
         self.free_memory_space_fn = Self::free_memory_space;
     }
@@ -356,6 +387,8 @@ impl GCD {
         len: usize,
         capabilities: u64,
     ) -> Result<usize, EfiError> {
+        ensure!(!self.efi_memory_map.frozen, EfiError::AccessDenied);
+        ensure!(self.efi_memory_map.generation.is_some(), EfiError::OutOfResources);
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(len > 0, EfiError::InvalidParameter);
         ensure!(base_address.checked_add(len).is_some_and(|sum| sum <= self.maximum_address), EfiError::Unsupported);
@@ -379,6 +412,7 @@ impl GCD {
 
         // all newly added memory is marked as RP
         match Self::split_state_transition_at_idx(
+            &mut self.efi_memory_map,
             memory_blocks,
             idx,
             base_address,
@@ -400,6 +434,8 @@ impl GCD {
     /// # Documentation
     /// UEFI Platform Initialization Specification, Release 1.8, Section II-7.2.4.4
     pub fn remove_memory_space(&mut self, base_address: usize, len: usize) -> Result<(), EfiError> {
+        ensure!(!self.efi_memory_map.frozen, EfiError::AccessDenied);
+        ensure!(self.efi_memory_map.generation.is_some(), EfiError::OutOfResources);
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(len > 0, EfiError::InvalidParameter);
         ensure!(base_address + len <= self.maximum_address, EfiError::Unsupported);
@@ -412,8 +448,14 @@ impl GCD {
         let idx = memory_blocks.get_closest_idx(&(base_address as u64)).ok_or(EfiError::NotFound)?;
         let block = *memory_blocks.get_with_idx(idx).ok_or(EfiError::NotFound)?;
 
-        match Self::split_state_transition_at_idx(memory_blocks, idx, base_address, len, MemoryStateTransition::Remove)
-        {
+        match Self::split_state_transition_at_idx(
+            &mut self.efi_memory_map,
+            memory_blocks,
+            idx,
+            base_address,
+            len,
+            MemoryStateTransition::Remove,
+        ) {
             Ok(_) => Ok(()),
             Err(InternalError::MemoryBlock(MemoryBlockError::BlockOutsideRange)) => error!(EfiError::NotFound),
             Err(InternalError::MemoryBlock(MemoryBlockError::InvalidStateTransition)) => match block {
@@ -570,7 +612,7 @@ impl GCD {
         log::trace!(target: "gcd_measure", "search");
         let idx = memory_blocks.get_closest_idx(&(base_address as u64)).ok_or(EfiError::NotFound)?;
 
-        Self::split_state_transition_at_idx(memory_blocks, idx, base_address, len, transition)
+        Self::split_state_transition_at_idx(&mut self.efi_memory_map, memory_blocks, idx, base_address, len, transition)
             .map(|_| ())
             .map_err(core::convert::Into::into)
     }
@@ -652,6 +694,7 @@ impl GCD {
             }
 
             match Self::split_state_transition_at_idx(
+                &mut self.efi_memory_map,
                 memory_blocks,
                 idx,
                 addr,
@@ -735,6 +778,7 @@ impl GCD {
             }
 
             match Self::split_state_transition_at_idx(
+                &mut self.efi_memory_map,
                 memory_blocks,
                 idx,
                 addr,
@@ -789,6 +833,7 @@ impl GCD {
         );
 
         match Self::split_state_transition_at_idx(
+            &mut self.efi_memory_map,
             memory_blocks,
             idx,
             address,
@@ -812,6 +857,8 @@ impl GCD {
         len: usize,
         attributes: u64,
     ) -> Result<(), EfiError> {
+        ensure!(!self.efi_memory_map.frozen, EfiError::AccessDenied);
+        ensure!(self.efi_memory_map.generation.is_some(), EfiError::OutOfResources);
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(len > 0, EfiError::InvalidParameter);
         ensure!(base_address + len <= self.maximum_address, EfiError::Unsupported);
@@ -837,6 +884,7 @@ impl GCD {
         let idx = memory_blocks.get_closest_idx(&(base_address as u64)).ok_or(EfiError::NotFound)?;
 
         match Self::split_state_transition_at_idx(
+            &mut self.efi_memory_map,
             memory_blocks,
             idx,
             base_address,
@@ -872,6 +920,8 @@ impl GCD {
         len: usize,
         capabilities: u64,
     ) -> Result<(), EfiError> {
+        ensure!(!self.efi_memory_map.frozen, EfiError::AccessDenied);
+        ensure!(self.efi_memory_map.generation.is_some(), EfiError::OutOfResources);
         ensure!(self.maximum_address != 0, EfiError::NotReady);
         ensure!(len > 0, EfiError::InvalidParameter);
         ensure!(base_address + len <= self.maximum_address, EfiError::Unsupported);
@@ -887,6 +937,7 @@ impl GCD {
         let idx = memory_blocks.get_closest_idx(&(base_address as u64)).ok_or(EfiError::NotFound)?;
 
         match Self::split_state_transition_at_idx(
+            &mut self.efi_memory_map,
             memory_blocks,
             idx,
             base_address,
@@ -968,12 +1019,16 @@ impl GCD {
     }
 
     fn split_state_transition_at_idx(
+        map_state: &mut EfiMemoryMapState,
         memory_blocks: &mut Rbt<MemoryBlock>,
         idx: usize,
         base_address: usize,
         len: usize,
         transition: MemoryStateTransition,
     ) -> Result<usize, InternalError> {
+        if map_state.frozen || map_state.generation.is_none() {
+            return Err(InternalError::Slice(SliceError::OutOfSpace));
+        }
         let mb_before_split = *memory_blocks.get_with_idx(idx).expect("Caller should ensure idx is valid.");
 
         log::trace!(target: "allocations", "[{}] Splitting memory block at {:#x}", function!(), base_address);
@@ -1024,6 +1079,23 @@ impl GCD {
             }
         };
 
+        // Compare the EFI-visible state of the changed interval, not its GCD node
+        // boundaries or a content hash. Splitting/coalescing alone is not a map change.
+        let before = Self::efi_memory_map_identity(&mb_before_split);
+        let mut current = memory_blocks.get_closest_idx(&mb_before_split.as_ref().base_address);
+        let mut changed = false;
+        while let Some(current_idx) = current {
+            let part = memory_blocks.get_with_idx(current_idx).expect("current_idx is valid");
+            if part.start() >= mb_before_split.end() {
+                break;
+            }
+            changed |= before != Self::efi_memory_map_identity(part);
+            current = memory_blocks.next_idx(current_idx);
+        }
+        if changed {
+            map_state.changed();
+        }
+
         // Lets see if we can merge the block with the next block
         if let Some(next_idx) = memory_blocks.next_idx(idx) {
             let mut next = *memory_blocks.get_with_idx(next_idx).expect("idx valid from insert");
@@ -1056,6 +1128,37 @@ impl GCD {
     /// returns the current count of blocks in the list.
     pub fn memory_descriptor_count(&self) -> usize {
         self.memory_blocks.len()
+    }
+
+    /// Allocation-free mutation identity. Never resolve allocator handles here:
+    /// allocator creation/reset can already hold `AllocatorMapLock` when entering GCD.
+    /// Owner changes conservatively invalidate even if two handles project to the
+    /// same EFI type. Access bits and allocation state with preserved ownership do
+    /// not affect the OS map. No hash or separately locked cache is involved.
+    fn efi_memory_map_identity(block: &MemoryBlock) -> Option<(GcdMemoryType, usize, u64)> {
+        let descriptor = block.as_ref();
+        if descriptor.length == 0
+            || !descriptor.length.is_multiple_of(UEFI_PAGE_SIZE as u64)
+            || !descriptor.base_address.is_multiple_of(UEFI_PAGE_SIZE as u64)
+        {
+            return None;
+        }
+        if descriptor.image_handle.is_null()
+            && !matches!(
+                descriptor.memory_type,
+                GcdMemoryType::SystemMemory
+                    | GcdMemoryType::Reserved
+                    | GcdMemoryType::Persistent
+                    | GcdMemoryType::Unaccepted
+            )
+            && !(descriptor.memory_type == GcdMemoryType::MemoryMappedIo
+                && descriptor.attributes & efi::MEMORY_RUNTIME != 0)
+        {
+            return None;
+        }
+        let attributes = descriptor.capabilities & !(efi::MEMORY_ACCESS_MASK | efi::MEMORY_RUNTIME)
+            | descriptor.attributes & efi::MEMORY_RUNTIME;
+        Some((descriptor.memory_type, descriptor.image_handle as usize, attributes))
     }
 
     /// Merges adjacent EFI memory descriptors in place.
@@ -1390,7 +1493,6 @@ pub struct SpinLockedGcd {
     aliased_mappings: tpl_mutex::TplMutex<Vec<AliasedMapping>>,
     /// Contains the current memory protection policy
     pub(crate) memory_protection_policy: MemoryProtectionPolicy,
-    last_efi_memory_map_key: tpl_mutex::TplMutex<Option<usize>>,
 }
 
 impl SpinLockedGcd {
@@ -1410,6 +1512,7 @@ impl SpinLockedGcd {
                 GCD {
                     maximum_address: 0,
                     memory_blocks: Rbt::new(),
+                    efi_memory_map: EfiMemoryMapState::new(),
                     allocate_memory_space_fn: GCD::allocate_memory_space_internal,
                     free_memory_space_fn: GCD::free_memory_space,
                     prioritize_32_bit_memory: false,
@@ -1426,7 +1529,6 @@ impl SpinLockedGcd {
             #[cfg(any(test, feature = "confidential_compute"))]
             aliased_mappings: tpl_mutex::TplMutex::new(efi::TPL_HIGH_LEVEL, Vec::new(), "GcdAliasedMappingsLock"),
             memory_protection_policy: MemoryProtectionPolicy::new(),
-            last_efi_memory_map_key: tpl_mutex::TplMutex::new(efi::TPL_HIGH_LEVEL, None, "LastEfiMemoryMapKeyLock"),
         }
     }
 
@@ -1473,6 +1575,7 @@ impl SpinLockedGcd {
         let (mut mem, mut io) = (self.memory.lock(), self.io.lock());
         mem.maximum_address = 0;
         mem.memory_blocks = Rbt::new();
+        mem.efi_memory_map = EfiMemoryMapState::new();
         io.maximum_address = 0;
         io.io_blocks = Rbt::new();
         self.page_table.lock().take();
@@ -1734,6 +1837,7 @@ impl SpinLockedGcd {
 
         match self.memory.lock().set_memory_space_attributes(base_address, len, attributes) {
             Ok(()) => {}
+            Err(e @ (EfiError::AccessDenied | EfiError::OutOfResources)) => return Err(e),
             Err(e) => {
                 log::error!(
                     "Failed to set GCD memory attributes for memory region {base_address:#x?} of length {len:#x?} with attributes {attributes:#x?}. Status: {e:#x?}",
@@ -1884,11 +1988,6 @@ impl SpinLockedGcd {
         self.memory.lock().memory_descriptor_count()
     }
 
-    // returns the current count of efi memory map relevant blocks in the list.
-    pub fn memory_descriptor_count_for_efi_memory_map(&self) -> usize {
-        self.memory.lock().memory_descriptor_count_for_efi_memory_map()
-    }
-
     /// Populates a caller-provided buffer with EFI memory map descriptors.
     ///
     /// This function writes EFI memory descriptors directly into the provided buffer,
@@ -1910,21 +2009,43 @@ impl SpinLockedGcd {
         self.memory.lock().populate_efi_memory_map(buffer, active_attributes)
     }
 
-    /// Gets the last EFI memory map key (CRC32 hash).
-    ///
-    /// Returns `None` if no memory map key has been set.
-    pub fn get_last_efi_memory_map_key(&self) -> Option<usize> {
-        *self.last_efi_memory_map_key.lock()
+    /// Build and issue a map/key snapshot without releasing the descriptor lock.
+    /// The caller holds the bin lock; `adjust` must not allocate or acquire GCD locks.
+    /// A missing key reports the required descriptor capacity, without issuing a key.
+    pub(crate) fn efi_memory_map_snapshot(
+        &self,
+        buffer: &mut [efi::MemoryDescriptor],
+        extra_descriptors: usize,
+        adjust: impl FnOnce(&mut [efi::MemoryDescriptor], usize) -> usize,
+    ) -> Result<(usize, Option<usize>), EfiError> {
+        let mut memory = self.memory.lock();
+        let key = memory.efi_memory_map.generation.ok_or(EfiError::OutOfResources)?;
+        let required = memory
+            .memory_descriptor_count_for_efi_memory_map()
+            .checked_add(extra_descriptors)
+            .ok_or(EfiError::OutOfResources)?;
+        if buffer.len() < required {
+            return Ok((required, None));
+        }
+        let count = memory.populate_efi_memory_map(buffer, false)?;
+        let count = adjust(buffer, count);
+        memory.efi_memory_map.issued_key = Some(key);
+        Ok((count, Some(key)))
     }
 
-    /// Sets the last EFI memory map key by computing the CRC32 hash of the provided memory map bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `memory_map_bytes` - The byte slice representing the EFI memory map
-    pub fn set_last_efi_memory_map_key(&self, memory_map_bytes: &[u8]) {
-        let key = crc32::calculate_crc32(memory_map_bytes) as usize;
-        *self.last_efi_memory_map_key.lock() = Some(key);
+    /// Invalidate snapshots before publishing a changed bin overlay. Caller holds
+    /// the bin lock, in the same Bin -> GCD order as `efi_memory_map_snapshot`.
+    pub(crate) fn efi_memory_map_overlay_changed(&self) -> Result<(), EfiError> {
+        let mut memory = self.memory.lock();
+        ensure!(!memory.efi_memory_map.frozen, EfiError::AccessDenied);
+        ensure!(memory.efi_memory_map.generation.is_some(), EfiError::OutOfResources);
+        memory.efi_memory_map.changed();
+        Ok(())
+    }
+
+    /// Validate an issued key against the current generation under the memory lock.
+    pub(crate) fn validate_efi_memory_map_key(&self, key: usize) -> Result<(), EfiError> {
+        self.memory.lock().efi_memory_map.validate(key)
     }
 }
 

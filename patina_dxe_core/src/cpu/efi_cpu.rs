@@ -18,7 +18,9 @@ mod stub;
 pub(crate) mod x64;
 
 cfg_if::cfg_if! {
-    if #[cfg(not(target_os = "uefi"))] {
+    if #[cfg(target_arch = "riscv64")] {
+        pub type EfiCpu = patina_internal_cpu::interrupts::EfiCpuRiscV64;
+    } else if #[cfg(not(target_os = "uefi"))] {
         /// A stand in implementation of the CPU struct. This will be architecture structure defined by the platform
         /// compilation.
         pub type EfiCpu = stub::EfiCpuStub;

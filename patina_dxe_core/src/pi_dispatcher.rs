@@ -12,6 +12,8 @@
 mod debug_image_info_table;
 mod fv;
 mod image;
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) mod runtime_protection;
 mod section_decompress;
 
 use alloc::{
@@ -171,6 +173,12 @@ impl<P: PlatformInfo> PiDispatcher<P> {
         bs.unload_image = Self::unload_image_efiapi;
         bs.exit = Self::exit_efiapi;
         system_table.boot_services().set(bs);
+
+        #[cfg(target_arch = "riscv64")]
+        runtime_protection::register(Self::validate_runtime_image_protection);
+
+        #[cfg(target_arch = "riscv64")]
+        patina_internal_cpu::interrupts::rv64_platform::register_handoff_check(Self::validate_runtime_handoff);
 
         // set up exit boot services callback
         let _ = EVENT_DB

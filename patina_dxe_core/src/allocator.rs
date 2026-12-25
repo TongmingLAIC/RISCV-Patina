@@ -816,6 +816,9 @@ pub unsafe fn core_free_pages(memory: efi::PhysicalAddress, pages: usize) -> Res
         return Err(EfiError::InvalidParameter);
     }
 
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    patina_internal_cpu::paging::check_image_stack_free(memory as usize..(memory as usize + size))?;
+
     let allocators = ALLOCATORS.lock();
 
     let mut memory_type = efi::CONVENTIONAL_MEMORY;
@@ -926,55 +929,39 @@ unsafe extern "efiapi" fn get_memory_map(
     // SAFETY: caller must ensure that memory_map_size is a valid pointer. It is null-checked above.
     let map_size = unsafe { memory_map_size.read_unaligned() };
 
-    // Account for additional descriptors that may be produced during bin splitting.
-    let bin_extra_descriptors = MEMORY_BIN_MANAGER.lock().max_additional_descriptors();
-    let base_descriptor_count = GCD.memory_descriptor_count_for_efi_memory_map();
-    let total_descriptor_count = base_descriptor_count + bin_extra_descriptors;
-    let required_map_size = total_descriptor_count * mem::size_of::<efi::MemoryDescriptor>();
-    debug_assert!(required_map_size != 0);
-    if required_map_size == 0 {
-        return efi::Status::NOT_FOUND;
-    }
-    // SAFETY: caller must ensure that memory_map_size is a valid pointer. It is null-checked above.
-    unsafe { memory_map_size.write_unaligned(required_map_size) };
-    if map_size < required_map_size {
-        return efi::Status::BUFFER_TOO_SMALL;
-    }
-
-    if memory_map.is_null() {
-        return efi::Status::INVALID_PARAMETER;
-    }
-
+    // Lock ordering is Bin -> GCD. Snapshot construction does not allocate and
+    // holds both locks until descriptors and the issued generation agree.
+    let bin_manager = MEMORY_BIN_MANAGER.lock();
     let descriptor_count = map_size / mem::size_of::<efi::MemoryDescriptor>();
-
-    // SAFETY: caller must ensure that memory_map is a valid pointer for at least descriptor_count elements.
-    // It is null-checked above and the size has been validated.
-    let buffer = unsafe { slice::from_raw_parts_mut(memory_map, descriptor_count) };
-
-    let actual_count = match GCD.populate_efi_memory_map(buffer, false) {
-        Ok(count) => count,
-        Err(err) => return err.into(),
+    let buffer = if memory_map.is_null() {
+        &mut [][..]
+    } else {
+        // SAFETY: caller supplies writable, aligned storage for map_size bytes.
+        unsafe { slice::from_raw_parts_mut(memory_map, descriptor_count) }
     };
-
-    // Apply memory bin descriptors: convert free memory within bin regions to the bin's type.
-    let actual_count = MEMORY_BIN_MANAGER.lock().apply_bin_descriptors(buffer, actual_count);
-
-    let actual_map_size = actual_count * mem::size_of::<efi::MemoryDescriptor>();
-
-    // Write back the actual map size after merging
-    // SAFETY: caller must ensure that memory_map_size is a valid pointer. It is null-checked above.
+    let (actual_count, key) =
+        match GCD.efi_memory_map_snapshot(buffer, bin_manager.max_additional_descriptors(), |buffer, count| {
+            bin_manager.apply_bin_descriptors(buffer, count)
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(err) => return err.into(),
+        };
+    drop(bin_manager);
+    let Some(actual_map_size) = actual_count.checked_mul(mem::size_of::<efi::MemoryDescriptor>()) else {
+        return efi::Status::OUT_OF_RESOURCES;
+    };
+    // SAFETY: memory_map_size was checked above; caller guarantees writable storage.
     unsafe { memory_map_size.write_unaligned(actual_map_size) };
-
-    // SAFETY: caller must ensure that map_key is a valid pointer if it is not null.
-    unsafe {
-        if !map_key.is_null() {
-            let memory_map_as_bytes = slice::from_raw_parts(memory_map.cast::<u8>(), actual_map_size);
-            GCD.set_last_efi_memory_map_key(memory_map_as_bytes);
-            if let Some(key) = GCD.get_last_efi_memory_map_key() {
-                log::debug!(target: "efi_memory_map", "Calculated EFI memory map key: {key:#X}");
-                map_key.write_unaligned(key);
-            }
-        }
+    let Some(key) = key else {
+        return if memory_map.is_null() && map_size >= actual_map_size {
+            efi::Status::INVALID_PARAMETER
+        } else {
+            efi::Status::BUFFER_TOO_SMALL
+        };
+    };
+    if !map_key.is_null() {
+        // SAFETY: caller guarantees writable storage when map_key is non-null.
+        unsafe { map_key.write_unaligned(key) };
     }
 
     log::debug!(target: "efi_memory_map", "EFI_MEMORY_MAP: \n{:?}", MemoryDescriptorSlice(
@@ -1031,10 +1018,7 @@ fn dump_allocator_details() {
 }
 
 pub fn terminate_memory_map(map_key: usize) -> Result<(), EfiError> {
-    match GCD.get_last_efi_memory_map_key() {
-        Some(key) if key == map_key => Ok(()),
-        _ => Err(EfiError::InvalidParameter),
-    }
+    GCD.validate_efi_memory_map_key(map_key)
 }
 
 #[cfg_attr(coverage, coverage(off))]
@@ -1287,7 +1271,13 @@ fn initialize_memory_bins(hob_list: &HobList, memory_type_info: &[EFiMemoryTypeI
         return;
     }
 
-    *MEMORY_BIN_MANAGER.lock() = local_manager;
+    let mut bin_manager = MEMORY_BIN_MANAGER.lock();
+    if let Err(err) = GCD.efi_memory_map_overlay_changed() {
+        log::error!("Cannot publish memory bin overlay: {err}");
+        return;
+    }
+    *bin_manager = local_manager;
+    drop(bin_manager);
     reserve_bin_ranges();
 }
 
@@ -2772,6 +2762,232 @@ mod tests {
                 )
             };
             assert_eq!(status, efi::Status::INVALID_PARAMETER);
+        });
+    }
+
+    /// Return actual EFI descriptors using only host-owned observation storage.
+    fn map_key_snapshot() -> (usize, Vec<(u32, u64, u64, u64)>) {
+        let mut buffer = vec![
+            efi::MemoryDescriptor {
+                r#type: 0,
+                physical_start: 0,
+                virtual_start: 0,
+                number_of_pages: 0,
+                attribute: 0
+            };
+            1024
+        ];
+        let mut size = buffer.len() * mem::size_of::<efi::MemoryDescriptor>();
+        let mut key = 0;
+        // SAFETY: all output storage is live and the descriptor buffer has size bytes.
+        let status = unsafe {
+            get_memory_map(
+                &raw mut size,
+                buffer.as_mut_ptr(),
+                &raw mut key,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, efi::Status::SUCCESS);
+        buffer.truncate(size / mem::size_of::<efi::MemoryDescriptor>());
+        (key, buffer.iter().map(|d| (d.r#type, d.physical_start, d.number_of_pages, d.attribute)).collect())
+    }
+
+    fn map_key_allocate_pages() -> efi::PhysicalAddress {
+        let mut address = 0;
+        // SAFETY: address is writable; this requests a fresh allocation from the test GCD.
+        assert_eq!(
+            // SAFETY: test-owned output storage is valid; page ranges are live test allocations.
+            unsafe { allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, 7, &raw mut address) },
+            efi::Status::SUCCESS
+        );
+        address
+    }
+
+    #[test]
+    fn map_key_stable_snapshot() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            assert_eq!(map_key_snapshot(), map_key_snapshot());
+        });
+    }
+
+    #[test]
+    fn map_key_pages_invalidate_without_another_get_map() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let (old, before) = map_key_snapshot();
+            let address = map_key_allocate_pages();
+            assert_eq!(terminate_memory_map(old), Err(EfiError::InvalidParameter));
+            let (new, after) = map_key_snapshot();
+            assert_ne!(before, after);
+            assert_ne!(old, new);
+            // Only the key validator is tested, NOT full successful EBS.
+            assert_eq!(terminate_memory_map(new), Ok(()));
+            // SAFETY: address is the live seven-page test allocation.
+            assert_eq!(unsafe { free_pages(address, 7) }, efi::Status::SUCCESS);
+        });
+    }
+
+    #[test]
+    fn map_key_restored_bytes_do_not_restore_historical_key() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let (old, before) = map_key_snapshot();
+            let address = map_key_allocate_pages();
+            // SAFETY: address is the live seven-page test allocation.
+            assert_eq!(unsafe { free_pages(address, 7) }, efi::Status::SUCCESS);
+            let (new, after) = map_key_snapshot();
+            assert_eq!(before, after);
+            assert_ne!(old, new);
+            assert_eq!(terminate_memory_map(old), Err(EfiError::InvalidParameter));
+        });
+    }
+
+    #[test]
+    fn map_key_pool_backing_and_reuse() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let (old, before) = map_key_snapshot();
+            let mut first = core::ptr::null_mut();
+            // SAFETY: first is writable; a fresh pool's backing pages come from the test GCD.
+            assert_eq!(unsafe { allocate_pool(efi::LOADER_DATA, 16, &raw mut first) }, efi::Status::SUCCESS);
+            let (backed, backing) = map_key_snapshot();
+            assert_ne!(old, backed);
+            assert_ne!(before, backing);
+            let mut second = core::ptr::null_mut();
+            // SAFETY: second is writable and the first allocation remains live.
+            assert_eq!(unsafe { allocate_pool(efi::LOADER_DATA, 16, &raw mut second) }, efi::Status::SUCCESS);
+            assert_eq!(map_key_snapshot(), (backed, backing.clone()));
+            // SAFETY: both pointers are live pool allocations; freeing one retains backing pages.
+            assert_eq!(unsafe { free_pool(second) }, efi::Status::SUCCESS);
+            assert_eq!(map_key_snapshot(), (backed, backing.clone()));
+            // SAFETY: first remains live; retirement's access bits are not EFI map changes.
+            assert_eq!(unsafe { free_pool(first) }, efi::Status::SUCCESS);
+            assert_eq!(map_key_snapshot(), (backed, backing));
+        });
+    }
+
+    #[test]
+    fn map_key_gcd_attributes_and_capabilities() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let address = map_key_allocate_pages();
+            let (old, _) = map_key_snapshot();
+            let desc = GCD.get_memory_descriptor_for_address(address, |_, _| true).unwrap();
+            assert!(matches!(
+                GCD.set_memory_space_attributes(
+                    address as usize,
+                    7 * UEFI_PAGE_SIZE,
+                    desc.attributes | efi::MEMORY_RUNTIME
+                ),
+                Ok(()) | Err(EfiError::NotReady)
+            ));
+            assert_eq!(terminate_memory_map(old), Err(EfiError::InvalidParameter));
+            let (runtime_key, runtime_map) = map_key_snapshot();
+            assert!(matches!(
+                GCD.set_memory_space_attributes(
+                    address as usize,
+                    7 * UEFI_PAGE_SIZE,
+                    desc.attributes | efi::MEMORY_RUNTIME
+                ),
+                Ok(()) | Err(EfiError::NotReady)
+            ));
+            assert_eq!(map_key_snapshot(), (runtime_key, runtime_map));
+            GCD.set_memory_space_capabilities(address as usize, 7 * UEFI_PAGE_SIZE, desc.capabilities ^ efi::MEMORY_WT)
+                .unwrap();
+            assert_eq!(terminate_memory_map(runtime_key), Err(EfiError::InvalidParameter));
+        });
+    }
+
+    #[test]
+    fn map_key_freeze_blocks_all_descriptor_mutations() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let address = map_key_allocate_pages();
+            let (key, before) = map_key_snapshot();
+            GCD.lock_memory_space();
+            assert_eq!(terminate_memory_map(key), Ok(()));
+            let mut next = 0;
+            // SAFETY: next is writable. Frozen allocation must fail without changing it.
+            assert_ne!(
+                // SAFETY: test-owned output storage is valid; page ranges are live test allocations.
+                unsafe { allocate_pages(efi::ALLOCATE_ANY_PAGES, efi::LOADER_DATA, 1, &raw mut next) },
+                efi::Status::SUCCESS
+            );
+            assert_eq!(
+                GCD.set_memory_space_capabilities(address as usize, UEFI_PAGE_SIZE, 0),
+                Err(EfiError::AccessDenied)
+            );
+            assert_eq!(
+                GCD.set_memory_space_attributes(address as usize, UEFI_PAGE_SIZE, efi::MEMORY_RUNTIME),
+                Err(EfiError::AccessDenied)
+            );
+            assert_eq!(GCD.remove_memory_space(address as usize, UEFI_PAGE_SIZE), Err(EfiError::AccessDenied));
+            assert_eq!(GCD.efi_memory_map_overlay_changed(), Err(EfiError::AccessDenied));
+            // Frozen FreePages may retain the existing legacy no-op-success policy, but may not edit the map.
+            // SAFETY: address is still the live test allocation.
+            let _ = unsafe { free_pages(address, 7) };
+            assert_eq!(map_key_snapshot(), (key, before));
+            GCD.unlock_memory_space();
+        });
+    }
+
+    #[test]
+    fn map_key_bad_capacity_and_null_outputs_do_not_issue_key() {
+        with_locked_state(GcdInit::WithSize(0x1000000), |_| {
+            let mut size = 0;
+            let mut key = usize::MAX;
+            // SAFETY: size/key are writable; null map requests required capacity.
+            assert_eq!(
+                // SAFETY: test-owned output storage is valid; page ranges are live test allocations.
+                unsafe {
+                    get_memory_map(
+                        &raw mut size,
+                        core::ptr::null_mut(),
+                        &raw mut key,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                },
+                efi::Status::BUFFER_TOO_SMALL
+            );
+            assert_eq!(key, usize::MAX);
+            assert_eq!(terminate_memory_map(key), Err(EfiError::InvalidParameter));
+            // SAFETY: outputs are writable but a null map with sufficient size is invalid.
+            assert_eq!(
+                // SAFETY: test-owned output storage is valid; page ranges are live test allocations.
+                unsafe {
+                    get_memory_map(
+                        &raw mut size,
+                        core::ptr::null_mut(),
+                        &raw mut key,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                },
+                efi::Status::INVALID_PARAMETER
+            );
+            let mut buffer = vec![
+                efi::MemoryDescriptor {
+                    r#type: 0,
+                    physical_start: 0,
+                    virtual_start: 0,
+                    number_of_pages: 0,
+                    attribute: 0
+                };
+                size / mem::size_of::<efi::MemoryDescriptor>()
+            ];
+            // SAFETY: buffer has exactly the previously returned conservative capacity.
+            assert_eq!(
+                // SAFETY: test-owned output storage is valid; page ranges are live test allocations.
+                unsafe {
+                    get_memory_map(
+                        &raw mut size,
+                        buffer.as_mut_ptr(),
+                        &raw mut key,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                },
+                efi::Status::SUCCESS
+            );
+            assert_eq!(terminate_memory_map(key), Ok(()));
         });
     }
 

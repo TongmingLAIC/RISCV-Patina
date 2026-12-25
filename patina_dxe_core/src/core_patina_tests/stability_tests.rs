@@ -9,18 +9,26 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::test_support::{PageTableLevel, flush_tlb, get_index, get_pte_state, get_self_mapped_page_table, is_mapped};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{GCD, gcd::AllocateType};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use alloc::vec::Vec;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use patina::standard::efi;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use patina::{
     pi::dxe_services::GcdMemoryType,
     {SIZE_1GB, SIZE_2MB, SIZE_4KB},
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use patina_paging::MemoryAttributes;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use patina_test::{patina_test, u_assert, u_assert_eq};
 
 /// Stability Test: Split a 2MB page into 4KB pages and verify correctness
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(timer = 3_000_000)] // 300ms interval
 fn page_table_tests_2mb_split() -> patina_test::error::Result {
@@ -154,6 +162,7 @@ fn page_table_tests_2mb_split() -> patina_test::error::Result {
 }
 
 /// Stability Test: Split a 1GB page into 4KB pages and verify correctness
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(timer = 3_000_000)] // 300ms interval
 fn page_table_tests_1gb_split() -> patina_test::error::Result {
@@ -239,6 +248,7 @@ fn page_table_tests_1gb_split() -> patina_test::error::Result {
 }
 
 /// Stability Test: Map a 2MB page, unmap it, map a 4KB region in it, pattern it, flush tlbs, and verify pattern
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(timer = 3_000_000)] // 300ms interval
 fn page_table_tests_2mb_unmap() -> patina_test::error::Result {
@@ -333,6 +343,7 @@ fn page_table_tests_2mb_unmap() -> patina_test::error::Result {
 }
 
 /// Stability Test: Map a 1GB page, unmap it, map a 2MB region in it, pattern it, flush tlbs, and verify pattern
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(timer = 3_000_000)] // 300ms interval
 fn page_table_tests_1gb_unmap_2mb_remap() -> patina_test::error::Result {
@@ -429,6 +440,7 @@ fn page_table_tests_1gb_unmap_2mb_remap() -> patina_test::error::Result {
 }
 
 /// Stability Test: Map a 1GB page, unmap it, map a 4KB region in it, pattern it, flush tlbs, and verify pattern
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(timer = 3_000_000)] // 300ms interval
 fn page_table_tests_1gb_unmap_4kb_remap() -> patina_test::error::Result {
@@ -532,3 +544,33 @@ fn page_table_tests_1gb_unmap_4kb_remap() -> patina_test::error::Result {
     }
     Ok(())
 }
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(timer = 3_000_000)]
+    page_table_tests_2mb_split
+);
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(timer = 3_000_000)]
+    page_table_tests_1gb_split
+);
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(timer = 3_000_000)]
+    page_table_tests_2mb_unmap
+);
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(timer = 3_000_000)]
+    page_table_tests_1gb_unmap_2mb_remap
+);
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(timer = 3_000_000)]
+    page_table_tests_1gb_unmap_4kb_remap
+);

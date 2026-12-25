@@ -18,6 +18,83 @@ use patina_internal_cpu::paging::PagingError;
 
 const PAGE_POOL_CAPACITY: usize = 512;
 
+#[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+impl SpinLockedGcd {
+    /// Validate the live identity mapping before accessing the fixed platform DTB or its new copy.
+    pub(crate) fn check_fdt_mapping(&self, address: u64, size: usize, writable: bool) -> Result<(), EfiError> {
+        let start = address & !(UEFI_PAGE_SIZE as u64 - 1);
+        let end = address
+            .checked_add(size as u64)
+            .and_then(|n| n.checked_add(UEFI_PAGE_SIZE as u64 - 1))
+            .ok_or(EfiError::InvalidParameter)?
+            & !(UEFI_PAGE_SIZE as u64 - 1);
+        let table = self.page_table.lock();
+        let table = table.as_ref().ok_or(EfiError::NotReady)?;
+        let attrs = table.query_memory_region(start, end - start).map_err(|_| EfiError::NoMapping)?;
+        if attrs.contains(MemoryAttributes::ReadProtect) || (writable && attrs.contains(MemoryAttributes::ReadOnly)) {
+            return Err(EfiError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// Called only with `ImageStack`'s still-owned Core page allocation, before coroutine transfer.
+    pub(crate) fn admit_image_stack(
+        &self,
+        allocation: &Box<[u8], patina::component::service::memory::PageFree>,
+    ) -> Result<patina_internal_cpu::paging::ImageStackLease, EfiError> {
+        let table = self.page_table.lock();
+        let table = table.as_ref().ok_or(EfiError::NotReady)?;
+        // SAFETY: The private ImageStack caller owns the actual CoreMemoryManager allocation.
+        // It retains the allocation and lease together, revoking on the parent before page release.
+        unsafe { table.admit_image_stack(allocation) }
+    }
+}
+
+/// Preserve the exact Core image's section protections when its HOB resource is Reserved.
+/// Only the surrounding Reserved pages belong to the subsequent blanket NX pass.
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+fn reserved_outside_image(
+    base: u64,
+    length: u64,
+    image_base: u64,
+    image_length: u64,
+) -> Result<[Option<(u64, u64)>; 2], EfiError> {
+    let end = base.checked_add(length).ok_or(EfiError::InvalidParameter)?;
+    let image_end = image_base.checked_add(image_length).ok_or(EfiError::InvalidParameter)?;
+    if length == 0 || image_length == 0 {
+        return Err(EfiError::InvalidParameter);
+    }
+    if end <= image_base || image_end <= base {
+        return Ok([Some((base, length)), None]);
+    }
+    let before = (base < image_base).then(|| (base, image_base - base));
+    let after = (image_end < end).then(|| (image_end, end - image_end));
+    Ok([before, after])
+}
+
+#[cfg(test)]
+mod reserved_tests {
+    use super::*;
+
+    #[test]
+    fn exact_core_exclusion_preserves_both_reserved_sides() {
+        assert_eq!(
+            reserved_outside_image(0x1000, 0x5000, 0x2000, 0x3000),
+            Ok([Some((0x1000, 0x1000)), Some((0x5000, 0x1000))])
+        );
+        assert_eq!(reserved_outside_image(0x2000, 0x3000, 0x2000, 0x3000), Ok([None, None]));
+        assert_eq!(reserved_outside_image(0x3000, 0x1000, 0x2000, 0x3000), Ok([None, None]));
+        assert_eq!(reserved_outside_image(0x1000, 0x2000, 0x2000, 0x3000), Ok([Some((0x1000, 0x1000)), None]));
+        assert_eq!(reserved_outside_image(0x4000, 0x2000, 0x2000, 0x3000), Ok([None, Some((0x5000, 0x1000))]));
+        for base in [0x1000, 0x5000] {
+            assert_eq!(reserved_outside_image(base, 0x1000, 0x2000, 0x3000), Ok([Some((base, 0x1000)), None]));
+        }
+        assert_eq!(reserved_outside_image(u64::MAX, 1, 0x2000, 0x3000), Err(EfiError::InvalidParameter));
+        assert_eq!(reserved_outside_image(0x1000, 0x1000, u64::MAX, 1), Err(EfiError::InvalidParameter));
+        assert_eq!(reserved_outside_image(0x1000, 0, 0x2000, 0x3000), Err(EfiError::InvalidParameter));
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PagingAllocator<'a> {
     page_pool: Vec<efi::PhysicalAddress>,
@@ -120,6 +197,44 @@ pub(crate) struct AliasedMapping {
 }
 
 impl SpinLockedGcd {
+    /// Read one runtime page and reject disagreement between GCD and the active page table.
+    /// No mapping, descriptor, owner, generation or freeze state is changed.
+    #[cfg(any(test, target_arch = "riscv64"))]
+    pub(crate) fn runtime_image_page_attributes(&self, address: usize) -> Result<u64, EfiError> {
+        let descriptor = self.get_memory_descriptor_for_address(address as u64, |_, allocated| allocated)?;
+        let end = address.checked_add(patina::UEFI_PAGE_SIZE).ok_or(EfiError::InvalidParameter)?;
+        let descriptor_end =
+            descriptor.base_address.checked_add(descriptor.length).ok_or(EfiError::InvalidParameter)?;
+        if !address.is_multiple_of(patina::UEFI_PAGE_SIZE) || end as u64 > descriptor_end {
+            return Err(EfiError::InvalidParameter);
+        }
+        let actual = {
+            let table = self.page_table.lock();
+            let table = table.as_ref().ok_or(EfiError::NotReady)?;
+            table.query_memory_region(address as u64, patina::UEFI_PAGE_SIZE as u64).map_err(|error| {
+                log::error!("Runtime page query failed at {address:#x}: {error:?}");
+                EfiError::NoMapping
+            })?
+        };
+        let mask = MemoryAttributes::AccessAttributesMask | MemoryAttributes::CacheAttributesMask;
+        if actual & mask != MemoryAttributes::from_bits_truncate(descriptor.attributes) & mask {
+            return Err(EfiError::AccessDenied);
+        }
+        // Runtime residency is projected from the real allocator owner by the existing
+        // EFI map policy; it is not necessarily present in GCD active attributes.
+        let memory_type = super::memory_type_for_handle(descriptor.image_handle).ok_or(EfiError::AccessDenied)?;
+        if !matches!(memory_type, efi::RUNTIME_SERVICES_CODE | efi::RUNTIME_SERVICES_DATA) {
+            return Err(EfiError::AccessDenied);
+        }
+        let projected = super::MemoryProtectionPolicy::apply_efi_memory_map_policy(
+            descriptor.attributes,
+            descriptor.capabilities,
+            descriptor.memory_type,
+            memory_type,
+        );
+        Ok(descriptor.attributes | (projected & efi::MEMORY_RUNTIME))
+    }
+
     pub(super) fn set_paging_attributes(
         &self,
         base_address: usize,
@@ -490,35 +605,51 @@ impl SpinLockedGcd {
 
         // now map MMIO. Drivers expect to be able to access MMIO regions as RW, so we need to map them as such
         for desc in mmio_res_descs {
-            // MMIO is not necessarily described at page granularity, but needs to be mapped as such in the page
-            // table
-            let base_address = desc.base_address as usize & !UEFI_PAGE_MASK;
-            let len = (desc.length as usize + UEFI_PAGE_MASK) & !UEFI_PAGE_MASK;
-            let new_attributes = GCD
-                .memory_protection_policy
-                .apply_allocated_memory_protection_policy(desc.attributes, desc.memory_type);
+            #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+            let ranges = if desc.memory_type == GcdMemoryType::Reserved {
+                reserved_outside_image(
+                    desc.base_address,
+                    desc.length,
+                    dxe_core_hob.alloc_descriptor.memory_base_address,
+                    dxe_core_hob.alloc_descriptor.memory_length,
+                )
+                .expect("Invalid Reserved/Core image range")
+            } else {
+                [Some((desc.base_address, desc.length)), None]
+            };
+            #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+            let ranges = [Some((desc.base_address, desc.length)), None];
+            for (base, length) in ranges.into_iter().flatten() {
+                let base_address = base as usize & !UEFI_PAGE_MASK;
+                let len = (length as usize + UEFI_PAGE_MASK) & !UEFI_PAGE_MASK;
+                // MMIO is not necessarily described at page granularity, but needs to be mapped as such in the page
+                // table
+                let new_attributes = GCD
+                    .memory_protection_policy
+                    .apply_allocated_memory_protection_policy(desc.attributes, desc.memory_type);
 
-            log::trace!(
-                target: "paging",
-                "Mapping {:?} region {:#x?} of length {:#x?} with attributes {:#x?}",
-                desc.memory_type,
-                base_address,
-                len,
-                new_attributes
-            );
-
-            if let Err(err) = self.set_memory_space_attributes(base_address, len, new_attributes) {
-                // if we fail to set these attributes we may or may not be able to continue to boot. It depends on
-                // if a driver attempts to touch this MMIO region
-                log::error!(
-                    "Failed to map {:?} region {:#x?} of length {:#x?} with attributes {:#x?}. Error: {:?}",
+                log::trace!(
+                    target: "paging",
+                    "Mapping {:?} region {:#x?} of length {:#x?} with attributes {:#x?}",
                     desc.memory_type,
                     base_address,
                     len,
-                    new_attributes,
-                    err
+                    new_attributes
                 );
-                debug_assert!(false);
+
+                if let Err(err) = self.set_memory_space_attributes(base_address, len, new_attributes) {
+                    // if we fail to set these attributes we may or may not be able to continue to boot. It depends on
+                    // if a driver attempts to touch this MMIO region
+                    log::error!(
+                        "Failed to map {:?} region {:#x?} of length {:#x?} with attributes {:#x?}. Error: {:?}",
+                        desc.memory_type,
+                        base_address,
+                        len,
+                        new_attributes,
+                        err
+                    );
+                    debug_assert!(false);
+                }
             }
         }
 
@@ -599,6 +730,18 @@ impl SpinLockedGcd {
             // pointer dereferences.
             log::error!("Failed to unmap page 0, which is reserved for null pointer detection. Error: {err}");
             debug_assert!(false);
+        }
+
+        #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+        {
+            // The retained provider is Reserved in the HOB. Override that pass's NX through GCD,
+            // not by silently promoting a PTE behind GCD's metadata. No unrelated reserved page is RX.
+            let code =
+                patina_internal_cpu::paging::retained_resident_code().expect("No retained resident code for paging");
+            let start = code.start & !(UEFI_PAGE_MASK as u64);
+            let end = align_up(code.end, UEFI_PAGE_SIZE as u64).expect("Resident code overflow");
+            self.set_memory_space_attributes(start as usize, (end - start) as usize, efi::MEMORY_WB | efi::MEMORY_RO)
+                .expect("Failed to retain resident code RX");
         }
 
         self.page_table.lock().as_mut().unwrap().install_page_table().expect("Failed to install the page table");

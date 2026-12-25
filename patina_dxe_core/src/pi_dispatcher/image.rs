@@ -33,8 +33,7 @@ use patina::{
 };
 
 use crate::{
-    GCD,
-    dxe_services::{self, core_set_memory_space_attributes},
+    GCD, dxe_services,
     events::EVENT_DB,
     filesystems::SimpleFile,
     gcd::MemoryProtectionPolicy,
@@ -61,7 +60,9 @@ pub const EFI_IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER: u16 = 12;
 const EXPECTED_IMAGE_MACHINE: u16 = pecoff::IMAGE_MACHINE_TYPE_X64;
 #[cfg(target_arch = "aarch64")]
 const EXPECTED_IMAGE_MACHINE: u16 = pecoff::IMAGE_MACHINE_TYPE_AARCH64;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_arch = "riscv64")]
+const EXPECTED_IMAGE_MACHINE: u16 = pecoff::IMAGE_MACHINE_TYPE_RISCV64;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
 compile_error!("Unsupported target_arch for PE/COFF image loading");
 
 // dummy function used to initialize PrivateImageData.entry_point.
@@ -215,13 +216,12 @@ impl PrivateImageData {
                 },
             )?;
 
-        // update the entry point. Transmute is required here to cast the raw function address to the ImageEntryPoint function pointer type.
-        // SAFETY: Entry point is computed from a validated PE image base and entry offset.
-        self.entry_point = unsafe {
-            transmute::<usize, extern "efiapi" fn(*mut c_void, *mut efi::SystemTable) -> efi::Status>(
-                physical_addr + self.pe_info.entry_point_offset,
-            )
-        };
+        let address = self.pe_info.entry_point_address(physical_addr).map_err(|_| EfiError::LoadError)?;
+        // SAFETY: Machine/subsystem and file-backed executable entry RVA were validated before allocation;
+        // relocation succeeded and the checked address is within the owned image. This constructs but does
+        // not call the pointer. Publication still requires image memory protections; StartImage retains
+        // the platform's executable-memory, instruction-cache coherence, and EFI ABI obligations.
+        self.entry_point = unsafe { transmute::<usize, efi::ImageEntryPoint>(address) };
 
         Ok(())
     }
@@ -649,6 +649,8 @@ mod dispatch {
     // define a stack structure for coroutine support.
     pub(super) struct ImageStack {
         pub(super) stack: Box<[u8], PageFree>,
+        #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+        lease: Option<patina_internal_cpu::paging::ImageStackLease>,
     }
 
     impl ImageStack {
@@ -674,13 +676,21 @@ mod dispatch {
                 dxe_services::core_set_memory_space_attributes(base_address, UEFI_PAGE_SIZE as u64, attributes)
             {
                 log::error!("Failed to set memory space attributes for stack guard page: {err}");
+                #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+                return Err(err);
                 // unfortunately, this needs to be commented out for now, because the tests have gotten too complex
                 // and need to be refactored to handle the page table
                 // debug_assert!(false);
             }
 
             // we have the guard page at the bottom, so we need to add a page to the stack pointer for the limit
-            Ok(ImageStack { stack })
+            #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+            let lease = Some(GCD.admit_image_stack(&stack)?);
+            Ok(ImageStack {
+                stack,
+                #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+                lease,
+            })
         }
 
         #[allow(unused)]
@@ -690,6 +700,15 @@ mod dispatch {
 
         pub(super) fn body(&self) -> &[u8] {
             self.stack.get(UEFI_PAGE_SIZE..).expect("stack is always > UEFI_PAGE_SIZE")
+        }
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    impl Drop for ImageStack {
+        fn drop(&mut self) {
+            // The coroutine is complete/reset and execution is back on its parent. Revoke before
+            // Box's PageFree can release the allocation. Failed revocation terminates, retaining it.
+            drop(self.lease.take());
         }
     }
 
@@ -810,6 +829,8 @@ mod dispatch {
             // executed.
             // SAFETY: force_reset prevents unwinding a suspended coroutine with a custom stack.
             unsafe { coroutine.force_reset() };
+            #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+            drop(coroutine.into_stack());
 
             self.image_data.lock().current_running_image = previous_image;
 
@@ -1322,31 +1343,73 @@ impl<P: super::PlatformInfo> super::PiDispatcher<P> {
         unsafe { Self::instance().exit(image_handle, status, exit_data_size, exit_data) }
     }
 
-    pub(super) extern "efiapi" fn runtime_image_protection_fixup_ebs(event: efi::Event, _context: *mut c_void) {
-        let mut private_data = Self::instance().image_data.lock();
-
-        for image in private_data.private_image_data.values_mut() {
-            // If the image was successfully added to the private_image_data map, then it must have a valid image buffer.
-            let buffer = image.image_buffer.as_ref();
+    /// Validate while ordinary admission is available; never mutate the map or permissions.
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn validate_runtime_image_protection() -> Result<(), EfiError> {
+        let private_data = Self::instance().image_data.lock();
+        for image in private_data.private_image_data.values() {
             if image.pe_info.image_type == EFI_IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER {
-                let cache_attrs =
-                    dxe_services::core_get_memory_space_descriptor(buffer.as_ptr() as efi::PhysicalAddress)
-                        .map_or(DEFAULT_CACHE_ATTR, |desc| desc.attributes & efi::CACHE_ATTRIBUTE_MASK);
+                let buffer = image.image_buffer.as_ref();
+                if image.image_info.image_base != buffer.as_ptr() as *mut c_void
+                    || image.image_info.image_size != buffer.len() as u64
+                {
+                    return Err(EfiError::InvalidParameter);
+                }
+                super::runtime_protection::validate(
+                    &image.pe_info,
+                    buffer,
+                    buffer.as_ptr() as usize,
+                    &image.relocation_data,
+                    |page| GCD.runtime_image_page_attributes(page),
+                )?;
+            }
+        }
+        Ok(())
+    }
 
-                match core_set_memory_space_attributes(
-                    buffer.as_ptr() as efi::PhysicalAddress,
-                    buffer.len() as u64,
-                    cache_attrs,
-                ) {
-                    Ok(()) => {
-                        // success, keep going
-                    }
-                    Err(status) => {
-                        log_debug_assert!(
-                            "Failed to set GCD attributes for runtime image {:#X?} with Status {:#X?}, may fail to relocate",
-                            buffer.as_ptr() as efi::PhysicalAddress,
-                            status
-                        );
+    /// Validates the bounded Runtime contract before either RV64 readiness check.
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn validate_runtime_handoff() -> Result<(), EfiError> {
+        super::runtime_protection::precheck()?;
+        crate::runtime::validate_handoff_contract()
+    }
+
+    pub(super) extern "efiapi" fn runtime_image_protection_fixup_ebs(event: efi::Event, _context: *mut c_void) {
+        // EDK II clears RO/XP to permit runtime relocation into code pages. RV64 cannot
+        // grant W+X. Retain protections only after proving all retained fixups writable/NX.
+        // This VOID callback cannot report a retryable status after EXIT has been signaled.
+        #[cfg(target_arch = "riscv64")]
+        if let Err(error) = Self::validate_runtime_image_protection() {
+            panic!("Runtime image protections cannot be retained safely: {error:?}");
+        }
+
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let mut private_data = Self::instance().image_data.lock();
+
+            for image in private_data.private_image_data.values_mut() {
+                // If the image was successfully added to the private_image_data map, then it must have a valid image buffer.
+                let buffer = image.image_buffer.as_ref();
+                if image.pe_info.image_type == EFI_IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER {
+                    let cache_attrs =
+                        dxe_services::core_get_memory_space_descriptor(buffer.as_ptr() as efi::PhysicalAddress)
+                            .map_or(DEFAULT_CACHE_ATTR, |desc| desc.attributes & efi::CACHE_ATTRIBUTE_MASK);
+
+                    match dxe_services::core_set_memory_space_attributes(
+                        buffer.as_ptr() as efi::PhysicalAddress,
+                        buffer.len() as u64,
+                        cache_attrs,
+                    ) {
+                        Ok(()) => {
+                            // success, keep going
+                        }
+                        Err(status) => {
+                            log_debug_assert!(
+                                "Failed to set GCD attributes for runtime image {:#X?} with Status {:#X?}, may fail to relocate",
+                                buffer.as_ptr() as efi::PhysicalAddress,
+                                status
+                            );
+                        }
                     }
                 }
             }
@@ -1391,14 +1454,14 @@ fn core_load_pe_image(
 
     let pe_file_name = pe_info.filename_or("Unknown");
 
-    if pe_info.machine != EXPECTED_IMAGE_MACHINE {
-        log::error!(
-            "core_load_pe_image failed: {pe_file_name} unsupported machine type {:#x?} (expected {:#x?})",
-            pe_info.machine,
-            EXPECTED_IMAGE_MACHINE
-        );
-        return Err(EfiError::Unsupported);
-    }
+    pe_info.validate_for_machine(EXPECTED_IMAGE_MACHINE).map_err(|err| {
+        log::error!("core_load_pe_image failed: {pe_file_name} unsupported image: {err:?}");
+        EfiError::Unsupported
+    })?;
+    pe_info.entry_point_address(0).map_err(|err| {
+        log::error!("core_load_pe_image failed: {pe_file_name} invalid entry point: {err:?}");
+        EfiError::LoadError
+    })?;
 
     // based on the image type, determine the correct allocator and code/data types.
     let (code_type, data_type) = match pe_info.image_type {
@@ -1415,7 +1478,7 @@ fn core_load_pe_image(
     let size = pe_info.size_of_image as usize;
 
     // the section alignment must be at least the size of a page
-    if !alignment.is_multiple_of(UEFI_PAGE_SIZE) {
+    if alignment == 0 || !alignment.is_multiple_of(UEFI_PAGE_SIZE) {
         log::error!(
             "core_load_pe_image failed: {pe_file_name} section alignment of {alignment:#x?} is not a multiple of page size {UEFI_PAGE_SIZE:#x?}"
         );
@@ -1780,6 +1843,33 @@ mod tests {
             crate::test_collateral!("invalid_directory_name_offset_hii.pe32");
         pub const RUST_IMAGE_INVALID_RELOC_DIR_SIZE: &str =
             crate::test_collateral!("invalid_relocation_directory_size.efi");
+    }
+
+    #[test]
+    fn invalid_image_never_produces_a_callable_private_image() {
+        use scroll::{LE, Pread, Pwrite};
+        let valid = std::fs::read(test_paths::RUST_IMAGE).unwrap();
+        let pe = valid.pread_with::<u32>(0x3C, LE).unwrap() as usize;
+        let size = UefiPeInfo::parse(&valid).unwrap().size_of_image;
+        // All failures occur before allocation, protocol publication, or entry construction.
+        for entry in [0, size, u32::MAX] {
+            let mut image = valid.clone();
+            image.pwrite_with(entry, pe + 24 + 16, LE).unwrap();
+            assert!(matches!(core_load_pe_image(&image, empty_image_info()), Err(EfiError::LoadError)));
+        }
+        for machine in [
+            pecoff::IMAGE_MACHINE_TYPE_RISCV64,
+            pecoff::IMAGE_MACHINE_TYPE_AARCH64,
+            pecoff::IMAGE_MACHINE_TYPE_X64,
+            0xFFFF,
+        ] {
+            if machine == EXPECTED_IMAGE_MACHINE {
+                continue;
+            }
+            let mut image = valid.clone();
+            image.pwrite_with(machine, pe + 4, LE).unwrap();
+            assert!(matches!(core_load_pe_image(&image, empty_image_info()), Err(EfiError::Unsupported)));
+        }
     }
 
     fn with_locked_state<F: Fn() + std::panic::RefUnwindSafe>(f: F) {
@@ -3041,6 +3131,10 @@ mod tests {
             let virtual_address_offset = section_table_offset + 12;
             let unaligned_value: u32 = 0x1001; // Unaligned by 1 byte
             image[virtual_address_offset..virtual_address_offset + 4].copy_from_slice(&unaligned_value.to_le_bytes());
+            // Keep the entry inside the shifted code section so this test still reaches the memory
+            // protection check rather than the earlier entry-RVA validation. It is never executed.
+            let entry_offset = pe_offset + 24 + 16;
+            image[entry_offset..entry_offset + 4].copy_from_slice(&0x1004u32.to_le_bytes());
 
             // Call core_load_pe_image directly (not load_image) to avoid FFI boundary
             let image_info = empty_image_info();
