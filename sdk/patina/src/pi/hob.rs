@@ -90,14 +90,19 @@ pub type EfiPhysicalAddress = u64;
 /// Type for a UEFI physical address.
 pub type EfiPhysicalAddress = u64;
 
+// RV64 PI HOB physical addresses use 64-bit storage, independently of target_os.
+#[cfg(target_arch = "riscv64")]
+/// Type for a UEFI physical address.
+pub type EfiPhysicalAddress = u64;
+
 // if the target is x86, then EfiPhysicalAddress is u32
 #[cfg(target_arch = "x86")]
 /// Type for a UEFI physical address.
 pub type EfiPhysicalAddress = u32;
 
-// if the target is not x86, x86_64, or aarch64, then alert the user
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!("This crate only (currently) supports x86, x86_64, and aarch64 architectures");
+// Keep an explicit guard for architectures whose PI HOB layouts are not supported.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+compile_error!("This crate only (currently) supports x86, x86_64, aarch64, and riscv64 architectures");
 
 // HOB type field is a UINT16
 /// Contains general state information used by the HOB producer phase. This HOB must be the first one in the HOB list.
