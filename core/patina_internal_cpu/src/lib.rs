@@ -10,6 +10,10 @@
 //!
 #![cfg_attr(all(not(feature = "std"), not(test), not(feature = "mockall")), no_std)]
 #![cfg_attr(coverage, feature(coverage_attribute))]
+#![cfg_attr(all(target_arch = "riscv64", feature = "alloc"), feature(allocator_api))]
+
+#[cfg(all(target_arch = "riscv64", feature = "alloc"))]
+extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
 pub mod gdt;

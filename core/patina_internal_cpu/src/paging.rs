@@ -14,6 +14,19 @@ use patina::error::EfiError;
 use patina_mtrr::error::MtrrError;
 use patina_paging::{MemoryAttributes, PtError};
 
+// Exercise the unsupported fallback in tests even when a native paging backend is selected.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod null;
+
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) mod riscv64;
+
+#[cfg(target_arch = "riscv64")]
+pub use riscv64::{
+    create_cpu_riscv64_paging as create_cpu_paging, open_active_cpu_riscv64_paging as open_active_cpu_paging,
+    retained_resident_code,
+};
+
 cfg_if::cfg_if! {
     if #[cfg(all(target_arch = "x86_64"))] {
         mod x64;
@@ -23,12 +36,18 @@ cfg_if::cfg_if! {
         mod aarch64;
         pub use aarch64::create_cpu_aarch64_paging as create_cpu_paging;
         pub use aarch64::open_active_cpu_aarch64_paging as open_active_cpu_paging;
-    } else {
+    } else if #[cfg(not(target_arch = "riscv64"))] {
         mod null;
         pub use null::create_cpu_null_paging as create_cpu_paging;
         pub use null::open_active_cpu_null_paging as open_active_cpu_paging;
     }
 }
+
+/// Opaque, non-transferable lease issued only for a validated Core `ImageStack` allocation.
+#[cfg(target_arch = "riscv64")]
+pub use crate::interrupts::riscv64::trap::installation::ImageStackLease;
+#[cfg(target_arch = "riscv64")]
+pub use crate::interrupts::riscv64::trap::installation::runtime::check_image_stack_free;
 
 /// Describes where the cache attributes of a memory region are maintained on this platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +152,23 @@ impl core::error::Error for PagingError {}
 /// The `PatinaPageTable` trait is Patina's abstraction layer over the `PageTable` trait
 /// provided by patina-paging. This trait manages architectural abstractions over the page tables.
 pub trait PatinaPageTable {
+    /// Admit an owned Core `ImageStack` after verifying its guard and live RW+NX mappings.
+    ///
+    /// This internal Core/CPU coordination hook is not a driver capability issuer.
+    /// Other backends retain their existing behavior and do not issue RV64 credentials.
+    ///
+    /// # Safety
+    /// The caller must be Core `StartImage`, holding the actual uniquely owned page allocation
+    /// produced by its memory manager. Keep the allocation stable and alive until the lease
+    /// is dropped on the issuing parent stack, after resetting the completed coroutine.
+    #[cfg(all(target_arch = "riscv64", feature = "alloc"))]
+    unsafe fn admit_image_stack(
+        &self,
+        _allocation: &alloc::boxed::Box<[u8], patina::component::service::memory::PageFree>,
+    ) -> Result<ImageStackLease, EfiError> {
+        Err(EfiError::Unsupported)
+    }
+
     /// Function to identity map the designated memory region with the provided
     /// attributes. The requested memory region will be mapped with the specified
     /// attributes, regardless of the current mapping state of the region.
