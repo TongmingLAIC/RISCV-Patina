@@ -1,0 +1,9 @@
+flowchart TB
+    accTitle: Planned work
+    N0["Stabilize the CPU port<br/>Traps, timers, paging and memory services"]
+    N1["Separate platform policy<br/>Replace fixed device and memory assumptions"]
+    N0 --> N1
+    N2["Test more configurations<br/>UEFI services, drivers, other platforms and CI"]
+    N1 --> N2
+    N3["Work with upstream<br/>Rebase, retest and propose focused changes"]
+    N2 --> N3

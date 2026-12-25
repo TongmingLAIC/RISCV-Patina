@@ -1,357 +1,114 @@
-# Patina
+<h1 align="center">Patina RV64</h1>
+<p align="center"><strong>A community port of the Rust UEFI DXE Core to RISC-V</strong></p>
+<p align="center">
+  <img src="docs/assets/arch.svg" alt="arch: RV64">
+  <img src="docs/assets/firmware.svg" alt="firmware: Rust">
+  <img src="docs/assets/upstream.svg" alt="upstream: Patina">
+  <img src="docs/assets/core.svg" alt="core: UEFI DXE">
+</p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><a href="#architecture">Architecture</a> · <a href="#support-matrix">Support matrix</a> · <a href="#upstream-comparison">Upstream comparison</a> · <a href="#integration">Integration</a> · <a href="#roadmap">Roadmap</a> · <a href="#contributing">Contributing</a></p>
 
-[![release]][_release]
-[![commit]][_commit]
-[![docs]][_docs]
-[![ci]][_ci]
-[![cov]][_cov]
+**Patina RV64** brings the [Patina](https://github.com/OpenDevicePartnership/patina) Driver Execution Environment (DXE) Core to 64-bit RISC-V. It gives firmware developers a way to run native Rust components alongside existing EFI drivers while adapting CPU, memory and timer support to a new platform. This is an independently maintained community fork. This fork makes no claim of upstream support or acceptance.
 
-This repository hosts the Patina project - a Rust implementation of UEFI firmware.
+**Where it runs.** A pinned development build on QEMU 10.2.4 `virt` reached UEFI Shell 2.2 and booted Linux `6.12.107-patina` to BusyBox 1.36.1. DXE ran on one boot hart even when Linux used four. These are integration results for one platform.
 
-The goal of this project is to serve as a replacement for core UEFI firmware components so they are written in Pure
-Rust as opposed to Rust wrappers around core implementation still written in C.
+> **Source branch (`rv64`, staged landing).** The RV64 port based on upstream Patina [`fa674785`](https://github.com/OpenDevicePartnership/patina/commit/fa6747851658c34a7c64b9a74f3939f64de1e6ec) (v24.0.0) is landing on `rv64` in four staged PRs (SDK → CPU/Sv39 → DXE Core → Debugger). For the reference QEMU `virt` boot chain, RustLoader, firmware volume assembly, and boot scripts, see [TongmingLAIC/RISCV-UEFI-BOOT](https://github.com/TongmingLAIC/RISCV-UEFI-BOOT). Upstream's original README is preserved at [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 
-We host a [Patina Community Call](https://github.com/OpenDevicePartnership/patina/discussions/1270). Details are
-maintained in the discussion thread. We welcome participation from anyone interested in learning more about Patina and
-contributing to its development.
+## Architecture
 
----
+[UEFI and PI](https://uefi.org/specifications) define complementary interfaces. UEFI describes the services visible to applications and OS loaders. The Platform Initialization (PI) specifications describe how firmware stages exchange data and how DXE discovers drivers. Patina implements core firmware logic in Rust. Its Component Model gives native code typed dependencies while the PI dispatcher loads conventional EFI drivers, including selected [EDK II](https://github.com/tianocore/edk2) modules.
 
-<div align="center">
+![The component and PI dispatchers share protocols and update the UEFI system table](docs/assets/architecture.svg)
 
-Unsafe Code<br />
 
-[![overall_unsafe_code]][_overall_unsafe_code] [![fn_unsafe_code]][_fn_unsafe_code]
-[![expr_unsafe_code]][_expr_unsafe_code]
+### A Rust component and an EFI driver
 
-[![impl_unsafe_code]][_impl_unsafe_code] [![traits_unsafe_code]][_traits_unsafe_code]
-[![methods_unsafe_code]][_methods_unsafe_code]
+1. The platform can register components, configuration and services through `ComponentInfo`. Core also registers built-in components. The component dispatcher resolves typed dependencies and retries pending components as services appear. The PI dispatcher evaluates firmware file dependencies and starts eligible drivers.
+2. One built-in Rust component, `SystemTableChecksumInstaller`, receives `Service<dyn ProtocolServices>` by injection. It registers notifications for architectural protocols including Metronome. The reference platform uses this default component without adding its own installer.
+3. The EDK II Metronome driver publishes its protocol. The Rust notification callback recalculates table checksums. Separately, the Core's `Stall` implementation uses the protocol's `WaitForTick`. The driver only needs the EFI protocol ABI. The callback path is visible in source, while the guest records show the driver loading and timing tests exercise service behavior.
 
-</div>
+## Support matrix
 
----
+**Supported** means exercised on the reference profile. **Partially Supported** identifies known limits. **Experimental** marks a narrow implementation that needs further validation. **Unverified** means there is no corresponding run evidence. **Planned** and **Not Supported** describe future work and current exclusions.
 
-<div>
-Patina is deployed in production environments and runs on both virtual machines and physical hardware, ranging from
-laptops to servers. Every Patina pull request is validated by booting to the EFI Shell on both AArch64 and x64 QEMU
-emulators before it can be merged. In addition, automated daily testing verifies successful booting of a selected set
-of operating systems. The latest operating system boot results are shown below.
-</div>
+| Area | Status | Provider and boundary |
+| --- | --- | --- |
+| RV64, EFI calling convention | Supported | Fork target and platform entry use `extern "efiapi"`, integer LP64 and a 16-byte aligned stack. Linux LP64D is a separate ABI. |
+| CPU initialization and CSRs | Supported | Fork initializes the supervisor CPU path before early Global Coherency Domain (GCD) locking. The platform supplies the boot hart and S-mode environment. |
+| Exception context and traps | Partially Supported | Fork supplies the RV64 register context, supervisor trap entry and synchronous handler dispatch. Arbitrary EFI exception callbacks and nested recovery are outside this path. |
+| Interrupts and timer | Partially Supported | Fork handles supervisor interrupt control and SBI TIME, deferring timer callbacks to normal execution. General external interrupt controllers remain unverified. |
+| Memory, HOBs and GCD | Supported | Upstream allocator and GCD consume PI resource descriptions. The fork adds RV64 addresses and mapping support. The earlier loader produces the HOBs. |
+| Sv39 paging | Partially Supported | Fork implements single-hart identity mappings for the reference RAM and selected MMIO pages. Device addresses still depend on QEMU. |
+| Cache maintenance | Experimental | SDK includes Zicbom primitives. The reference EFI path uses the platform's coherent QEMU model. Physical cache maintenance and non-coherent DMA are Unverified. |
+| PE/COFF images | Supported | Fork extends the Core image loader for RV64 machine `0x5064`, `DIR64` relocations and `ABSOLUTE` padding. The earlier loader relocates the Core itself. |
+| UEFI Boot Services | Partially Supported | Core memory, image, event and protocol services work with selected drivers through `ExitBootServices`. The Linux EFI Stub reported a read-only remapping warning. |
+| UEFI Runtime Services | Partially Supported | Core runtime image support, EDK II runtime drivers and the platform RTC binding work together. Clock access was tested after virtual address conversion. Variables are volatile and `SetTime` accepts years 2000–2099. |
+| SBI and platform backends | Partially Supported | The fork consumes supervisor services. The reference platform provides console, DTB policy and device bindings. RustSBI and OpenSBI run separately in M-mode. |
+| RV64 firmware MP Services and RTC wake alarms | Not Supported | The reference DXE path uses one hart. Linux manages SMP after firmware handoff. |
+| Additional virtual platforms and boards | Planned | Revisit memory maps, timers, cache behavior and device drivers for each target. |
 
----
+## Upstream comparison
 
-<div align="center">
-<b>Latest OS Boot Results</b><br />
+This comparison uses the fork's [upstream base `fa674785`](https://github.com/OpenDevicePartnership/patina/commit/fa6747851658c34a7c64b9a74f3939f64de1e6ec) and the revision pinned by the reference platform. It describes selected changes at that point in history. Check the relevant revisions before applying it to another checkout.
 
-<small>Versions Tested</small>
+| Module | Upstream at the base | RV64 implementation | Status |
+| --- | --- | --- | --- |
+| `sdk/patina` | X64 and AArch64 firmware backends, PI types | Supervisor primitives and 64-bit HOB addresses | Supported |
+| `core/patina_internal_cpu` | CPU, interrupt and paging abstractions | RV64 context, trap handling and Sv39 backend | Partially Supported |
+| `patina_dxe_core` | Common DXE dispatch, memory and image services | CPU initialization order, RV64 PE handling, boot hart protocol, FDT and timer integration | Partially Supported |
+| `core/patina_debugger` | X64 and AArch64 GDB target abstractions | Bounded RV64 register layout, XML target description and breakpoint plumbing | Partially Supported |
+| `components` | Native component library | Retained without a separate RV64 rewrite. Individual components need their own tests. | Unverified as a set |
 
-[![patina_sdk_version]][_patina_sdk_version] [![patina_dxe_core_qemu_version]][_patina_dxe_core_qemu_version]
-[![patina_qemu_commit]][_patina_qemu_commit] [![last_run]][_last_run]
+The platform EFI entry, earlier loader, FV assembly tools, boot media and device-specific libraries live in the integration project. Some fixed QEMU assumptions remain in the fork's paging and timer code. Separating them is a maintenance priority.
 
-<small>Boot Results</small>
+## Integration
 
-| Platform                                                                                                    | OS                                                                                                                         | Bootloader                         | DEBUG                                                                                  | RELEASE                                                                                    |
-| ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| [Q35](https://github.com/OpenDevicePartnership/patina-dxe-core-qemu/blob/main/bin/q35_dxe_core.rs)          | [Ubuntu](https://cloud-images.ubuntu.com/) ![ubuntu_x64_image_os_version] (x64)                                            | ![ubuntu_x64_image_bootloader]     | [![q35_debug_ssd_ubuntu_x64_image]][_q35_debug_ssd_ubuntu_x64_image]                   | [![q35_release_ssd_ubuntu_x64_image]][_q35_release_ssd_ubuntu_x64_image]                   |
-| [Q35](https://github.com/OpenDevicePartnership/patina-dxe-core-qemu/blob/main/bin/q35_dxe_core.rs)          | [Windows Validation OS](https://learn.microsoft.com/windows-hardware/manufacture/desktop/validation-os-overview) (x64)     | —                                  | [![q35_debug_ssd_windows_x64_image]][_q35_debug_ssd_windows_x64_image]                 | [![q35_release_ssd_windows_x64_image]][_q35_release_ssd_windows_x64_image]                 |
-| [ArmVirt](https://github.com/OpenDevicePartnership/patina-dxe-core-qemu/blob/main/bin/arm_virt_dxe_core.rs) | [Ubuntu](https://cloud-images.ubuntu.com/) ![ubuntu_aarch64_image_os_version] (aarch64)                                    | ![ubuntu_aarch64_image_bootloader] | [![armvirt_debug_ssd_ubuntu_aarch64_image]][_armvirt_debug_ssd_ubuntu_aarch64_image]   | [![armvirt_release_ssd_ubuntu_aarch64_image]][_armvirt_release_ssd_ubuntu_aarch64_image]   |
-| [ArmVirt](https://github.com/OpenDevicePartnership/patina-dxe-core-qemu/blob/main/bin/arm_virt_dxe_core.rs) | [Windows Validation OS](https://learn.microsoft.com/windows-hardware/manufacture/desktop/validation-os-overview) (aarch64) | —                                  | [![armvirt_debug_ssd_windows_aarch64_image]][_armvirt_debug_ssd_windows_aarch64_image] | [![armvirt_release_ssd_windows_aarch64_image]][_armvirt_release_ssd_windows_aarch64_image] |
+![Interfaces between an earlier loader, platform entry, common Core, RV64 code and EFI drivers](docs/assets/rv64-support.svg)
 
-To request a new operating system to be included in Patina's daily OS boot testing, please open a feature request
-(GitHub issue) in the
-[patina-qemu GitHub repository](https://github.com/OpenDevicePartnership/patina-qemu/issues/new?template=feature_request.yml).
 
-</div>
+[`RISCV-UEFI-BOOT`](https://github.com/TongmingLAIC/RISCV-UEFI-BOOT) is the reference integration. An alternative loader can target the same interfaces, but it must supply equivalent platform state or replace the reference adapter. A generic HOB list alone is insufficient.
 
-## Background
+1. **Prepare the CPU.** Establish a single S-mode boot hart, a valid stack, accessible supervisor CSRs, a usable time source and the required SBI services. The reference entry expects paging off and interrupts masked. Preserve the actual boot hart ID even when it is nonzero.
+2. **Describe memory.** Load and relocate the Core, synchronize instruction fetch and supply a PI HOB list with the handoff information table, resources, allocations, FV location and terminator. Keep the stack, image, memory descriptors and flattened device tree (FDT) available for as long as the platform and Core use them.
+3. **Implement the adapter.** Provide `PlatformInfo` with `MemoryInfo`, `CpuInfo`, `ComponentInfo` and a section extractor. Set up early I/O and board-specific FDT handling. The reference `patina_dxe_entry` takes the physical HOB pointer and calls `Core::entry_point`. This is a DXE entry, distinct from a UEFI application's two arguments.
+4. **Assemble the FV.** Supply RV64 EFI drivers, dependency expressions, console and boot policy. Include a BDS provider or equivalent integration for the Core's BDS protocol call. For Linux, check the FDT configuration table, RISC-V Boot Protocol, kernel image and initrd access.
+5. **Validate each boundary.** Start with a single hart and confirm Core entry, driver dispatch and a Shell command. Test OS entry separately through a successful `ExitBootServices`, kernel startup and PID 1. Exercise runtime calls after address conversion before claiming runtime support.
 
-There have been various [instances of advocacy](https://www.microsoft.com/en-us/msrc/blog/2019/11/using-rust-in-windows)
-for building system level software in [Rust](https://www.rust-lang.org/).
+The development platform uses Rust `nightly-2026-07-21`, a custom RV64 ELF target, a patched GenFw from EDK II `edk2-stable202505` and a platform Cargo workspace. The fork's default toolchain (`rust-toolchain.toml`, Rust `1.99.1`) targets host unit tests as well as X64 and AArch64 UEFI checks. End-to-end RV64 firmware builds, conversion tools and QEMU boot recipes are maintained in [`TongmingLAIC/RISCV-UEFI-BOOT`](https://github.com/TongmingLAIC/RISCV-UEFI-BOOT).
 
-This repository contains a Rust [UEFI](https://uefi.org/) firmware implementation called Patina. We plan to enable an
-incremental migration of today's firmware components largely written in C to Rust starting with the core. The primary
-objective for this effort is to improve the security and stability of system firmware by leveraging the memory safety
-offered by Rust while retaining similar boot performance.
+### Branches and quick host verification
 
-**Patina is not a simple port of C UEFI code to Rust**.
+- `rv64`: active RV64 port branch (based on upstream `fa674785` / v24.0.0)
+- `main`: mirrors upstream `OpenDevicePartnership/patina` for future rebase/sync
 
-Patina is a pure‑Rust UEFI firmware implementation that removes legacy complexity and introduces a modern architecture,
-while preserving compatibility with current PI Specifications and enabling a clear path toward writing more firmware
-components in pure Rust over time.
+```bash
+# Host unit tests
+RUST_LOG=warn cargo test -p patina -p patina_internal_cpu -p patina_debugger --lib
+RUST_LOG=warn cargo test -p patina_dxe_core --lib --no-default-features -- --test-threads=1
 
-**Simply writing individual C UEFI drivers in Rust is not equivalent to Patina**.
-
-To better understand the types of memory safety problems that
-Patina helps mitigate, see [Memory Safety Strategy](https://opendevicepartnership.github.io/patina/background/memory_safety_strategy.html).
-
-Otherwise, read the docs to learn about concepts like [Patina DXE Core Requirements](https://opendevicepartnership.github.io/patina/integrate/patina_dxe_core_requirements.html)
-and the [Patina Component Model](https://opendevicepartnership.github.io/patina/component/getting_started.html) to
-better understand how Patina is structured and how to integrate it into a platform.
-
-## Docs
-
-* **[Getting Started](https://opendevicepartnership.github.io/patina/):** Patina's official getting started guide,
-containing information regarding the project itself, integrating the Patina DXE Core into a platform, developing a
-Patina component for your platform, and developing Patina itself.
-* **[Patina DXE Core API docs](https://docs.rs/patina_dxe_core/latest/)** Patina DXE Core API documentation. Includes
-information for creating a Patina DXE Core EFI binary with platform customizations such as additional Patina
-components.
-* **[Patina SDK API docs](https://docs.rs/patina/latest/patina/)** Patina SDK API documentation that describes how to
-write a Patina component.
-
-## Important Notes
-
-Content in the main branch of the patina repository is expected to be functionally stable with the following exception:
-
-* Patina has optional pieces of functionality called "Patina components". While components are expected to adhere to
-the same standards of readiness as the rest of the repository, when evaluating a new component, consumers should
-verify that the component does not have special disclaimers or limitations noted in its documentation.
-
-Also, be aware that Patina has other branches that may host work that is not yet ready for the main branch. To learn
-more about these branches and the overall Patina release process, read the
-[Patina Release Process](https://github.com/OpenDevicePartnership/patina/blob/main/docs/src/rfc/text/0015-patina-release-process.md)
-RFC.
-
-Platform testing and integration feedback is very welcome.
-
-### AI Policy
-
-Patina does not accept contributions directly from AI tools (e.g. GitHub Copilot) and has an AI Policy defined in
-[CONTRIBUTING.md](CONTRIBUTING.md#ai-policy) that must be followed for any contributions that are AI-assisted.
-
-## Performing a Release
-
-Below is the information required to perform a release that publishes to crates.io:
-
-1. Review the current draft release on the github repo: [Releases](https://github.com/OpenDevicePartnership/patina/releases)
-   1. If something is incorrect, update it in the draft release
-   2. If you need to manually change the version, make sure you update the associated git tag value in the draft release
-2. Run the [Create Crate Version Update PR](https://github.com/OpenDevicePartnership/patina/actions/workflows/crate-version-update.yml)
-   workflow to generate a pull request that updates the repository crate version to the current release draft version.
-3. Review, approve, and merge the pull request. Should others request additional pull requests be merged before the
-   release is finalized, simply complete their pull requests first. Any changes to the release draft and pull request
-   created in step 2 will be automatically updated.
-4. Upon completion of the pull request created in step 2, the [Publish Release](https://github.com/OpenDevicePartnership/patina/actions/workflows/publish-release.yml)
-   workflow will automatically publish the github release and all crates in the repository to crates.io.
-
-## First-Time Tool Setup Instructions
-
-1. Follow the steps outlined by [Getting Started - Rust Programming Language (rust-lang.org)](https://www.rust-lang.org/learn/get-started)
-to install, update (if needed), and test cargo/rust.
-
-2. The `[toolchain]` section of the [rust-toolchain.toml](https://github.com/OpenDevicePartnership/patina/blob/HEAD/rust-toolchain.toml)
-file contains the tools necessary to compile and can be installed through rustup.
-
-   ```shell
-   rustup toolchain install
-   ```
-
-3. The `[tools]` section of the [rust-toolchain.toml](https://github.com/OpenDevicePartnership/patina/blob/HEAD/rust-toolchain.toml)
-file contains tools to support commands such as `cargo make coverage` and must be installed manually.  A local build
-does not need them all, but at a minimum, cargo-make and cargo-llvm-cov should be installed.
-
-   ```shell
-   cargo install cargo-make
-   cargo install cargo-llvm-cov
-   ```
-
-4. Another optional tool that has proven useful for speeding up the build process is 'cargo-binstall', located on
-[GitHub](https://github.com/cargo-bins/cargo-binstall).  See the readme.md file in that repository for installation and
-usage instructions.
-
-## Build
-
-All of the Patina crates can be compiled in one of 3 supported targets; aarch64, x64, or native.
-
-```shell
-cargo make build-aarch64
-   - or -
-cargo make build-x64
-   - or -
-cargo make build
+# Cross-architecture UEFI regression checks
+cargo check -p patina -p patina_internal_cpu -p patina_dxe_core -p patina_debugger --target x86_64-unknown-uefi
+cargo check -p patina -p patina_internal_cpu -p patina_dxe_core -p patina_debugger --target aarch64-unknown-uefi
 ```
 
-By default, the make compiles a developer build, but development or release can be indicated by using the "-p" flag
-*before* the task name. Note that `-p` before the task name selects the `cargo-make` profile, while `-p` after the task
-name is passed through to `cargo` as the usual package selector.
+## Roadmap
 
-```shell
-cargo make -p development build-aarch64
-   - or -
-cargo make -p release build-aarch64
-```
+![Planned CPU and memory work, platform separation, compatibility testing and upstream contributions](docs/assets/roadmap.svg)
 
-Any arguments after the task name are forwarded to the underlying `cargo` command unchanged, so the normal cargo flags
-work:
 
-```shell
-cargo make build-x64 -p patina_dxe_core
-cargo make check -p patina --features foo
-```
-
-## Test
-
-* Run all unit tests in the workspace:
-
-```shell
-cargo make test
-```
-
-* Run tests in an individual package:
-
-```shell
-cargo make test -p patina
-```
-
-Build on-platform tests in the workspace:
-
-```shell
-cargo make patina-test
-```
-
-* Build on-platform tests in an individual package:
-
-```shell
-cargo make patina-test -p patina_dxe_core
-```
-
-## Rust Version Updates
-
-Patina has a defined process that must be followed when updating the Rust or toolchain version used in the project. This
-sets clear expectations for developers and consumers. The update process can be found in the [Rust Version Update Process](https://opendevicepartnership.github.io/patina/dev/rust_version_update_process.html)
-page in the mdbook. If you are updating the toolchain version, you must follow that process.
-
-## Coverage
-
-The coverage command will generate test coverage data for all crates in the project.  To target a single crate, pass
-`-p <crate>` just as you would to `cargo`.
-
-```shell
-cargo make coverage
-   - or -
-cargo make coverage -p patina_dxe_core
-```
-
-## Benchmarks
-
-Various crates have benchmarks setup that can be executed using the `cargo make bench` command. Any arguments provided
-will be passed along to the bench command:
-
-```cmd
-cargo make bench -p patina
-cargo make bench -p patina --bench bench_component
-cargo make bench -p patina --bench bench_component -- with_component
-```
-
-Benchmarks utilize the [criterion](https://crates.io/crates/criterion) benchmarking library, so if new benchmarks are
-to be added, they should follow that documentation. Benchmarks can be added to any crate to test performance by
-following the same layout as existing benchmarks, and adding the benchmark to the appropriate crate's Cargo.toml file.
-
-## High-Level Patina Roadmap
-
-Patina's upcoming work falls into three main categories:
-
-1. **Stabilization** - Bug fixes, performance improvements, and feature completion for existing functionality. This
-   work is focused on ensuring that everything in Patina's main branch is stable and ready for production use. This is
-   the primary focus for the next several months.
-2. **Expansion** - Expansion of Patina's capabilities and this falls into two sub-categories:
-   1. **Component Growth** - Adding new components to Patina to replace equivalent C-based UEFI components. As new
-      components are made available, it is expected that platforms adopting Patina will incrementally remove their
-      C-based UEFI components as the equivalent Rust-based functionality is now available in their Patina build.
-   2. **MM Core Support** - Similar to the DXE Core support in Patina today, adding a Patina Standalone MM Core such
-      that the Management Mode (MM) core environment is written in Rust and a larger portion of MM drivers can be
-      ported to Patina MM components.
-3. **Ecosystem Integration** - This is broken down into two sub-categories:
-    1. **Firmware Ecosystem** - Patina adopters working together to ensure Patina works in their platforms and use
-        cases. This includes things like platform bring-up, integration with existing firmware components, and
-        validation against various hardware configurations.
-    2. **Rust Ecosystem** - Engaging with the broader Rust community to ensure Patina aligns with Rust's best
-        practices and leverages the latest Rust features. This includes things like contributing to Rust libraries,
-        participating in Rust forums, and collaborating with other Rust projects.
-
-### Status
-
-1. **Stabilization** - In Progress
-2. **Expansion**
-    1. **Component Growth** - In Progress
-    2. **MM Core Support** - Planned
-3. **Ecosystem Integration**
-    1. **Firmware Ecosystem** - In Progress
-    2. **Rust Ecosystem** - In Progress
-
-Patina welcomes and encourages community contributions to help accelerate progress in these focus areas. We also value
-your ideas and feedback on additional priorities that matter to the community.
+We plan to extend exception and paging tests, move platform choices behind explicit interfaces and test more UEFI services and drivers. Automated checks should cover host tests, cross-architecture builds, QEMU boots and eventually board runs. We aim to track upstream changes and propose independently testable patches after review.
 
 ## Contributing
 
-* Review Rust Documentation in the [/docs](https://github.com/OpenDevicePartnership/patina/blob/HEAD/docs/src/introduction.md)
-directory.
-* Run unit tests and ensure all pass.
+Start with a single boundary such as CPU context, HOB layout or an EFI protocol. Describe the upstream base, target, platform assumptions, expected behavior and a minimal test. Distinguish host tests, successful compilation and actual guest or board runs. Keep platform policy separate from reusable Core changes. For upstream proposals, follow Patina's contribution and human review guidelines.
 
-[release]: https://img.shields.io/crates/v/patina
-[_release]: https://github.com/OpenDevicePartnership/patina/releases/latest
-[commit]: https://img.shields.io/github/commits-since/OpenDevicePartnership/patina/latest/main?include_prereleases
-[_commit]: https://github.com/OpenDevicePartnership/patina/commits/main/
-[ci]: https://github.com/OpenDevicePartnership/patina/actions/workflows/ci-workflow.yml/badge.svg?branch=main&event=push
-[_ci]: https://github.com/OpenDevicePartnership/patina/actions/workflows/ci-workflow.yml
-[cov]: https://codecov.io/gh/OpenDevicePartnership/patina/graph/badge.svg?token=CWHWOUUGY6
-[_cov]: https://codecov.io/gh/OpenDevicePartnership/patina
-[docs]: https://img.shields.io/github/actions/workflow/status/OpenDevicePartnership/patina/publish-mdbook.yml?branch=main&label=docs
-[_docs]: https://opendevicepartnership.github.io/patina/
+## License
 
-[overall_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_overall.json
-[_overall_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_overall.json
-[fn_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_functions.json
-[_fn_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_functions.json
-[expr_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_exprs.json
-[_expr_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_exprs.json
-[impl_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_item_impls.json
-[_impl_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_item_impls.json
-[traits_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_item_traits.json
-[_traits_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_item_traits.json
-[methods_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_methods.json
-[_methods_unsafe_code]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina/refs/heads/unsafe-code-badges/x86_64-unknown-uefi/badge_methods.json
-[patina_sdk_version]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/env/patina-sdk.json
-[_patina_sdk_version]: https://github.com/OpenDevicePartnership/patina
-[patina_dxe_core_qemu_version]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/env/patina-dxe-core-qemu.json
-[_patina_dxe_core_qemu_version]: https://github.com/OpenDevicePartnership/patina-dxe-core-qemu
-[patina_qemu_commit]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/env/patina-qemu-commit.json
-[_patina_qemu_commit]: https://github.com/OpenDevicePartnership/patina-qemu/commits/main
-[last_run]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/env/last-run.json
-[_last_run]: .github/workflows/nightly-os-boot.yml
-[ubuntu_x64_image_os_version]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/images/ubuntu-x64-image-os-version.json
-[ubuntu_x64_image_bootloader]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/images/ubuntu-x64-image-bootloader.json
-[q35_debug_ssd_ubuntu_x64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/q35-debug-ssd-ubuntu-x64-image.json
-[_q35_debug_ssd_ubuntu_x64_image]: .github/workflows/nightly-os-boot.yml
-[q35_release_ssd_ubuntu_x64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/q35-release-ssd-ubuntu-x64-image.json
-[_q35_release_ssd_ubuntu_x64_image]: .github/workflows/nightly-os-boot.yml
-[q35_debug_ssd_windows_x64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/q35-debug-ssd-windows-x64-image.json
-[_q35_debug_ssd_windows_x64_image]: .github/workflows/nightly-os-boot.yml
-[q35_release_ssd_windows_x64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/q35-release-ssd-windows-x64-image.json
-[_q35_release_ssd_windows_x64_image]: .github/workflows/nightly-os-boot.yml
-[ubuntu_aarch64_image_os_version]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/images/ubuntu-aarch64-image-os-version.json
-[ubuntu_aarch64_image_bootloader]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/images/ubuntu-aarch64-image-bootloader.json
-[armvirt_debug_ssd_ubuntu_aarch64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/armvirt-debug-ssd-ubuntu-aarch64-image.json
-[_armvirt_debug_ssd_ubuntu_aarch64_image]: .github/workflows/nightly-os-boot.yml
-[armvirt_release_ssd_ubuntu_aarch64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/armvirt-release-ssd-ubuntu-aarch64-image.json
-[_armvirt_release_ssd_ubuntu_aarch64_image]: .github/workflows/nightly-os-boot.yml
-[armvirt_debug_ssd_windows_aarch64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/armvirt-debug-ssd-windows-aarch64-image.json
-[_armvirt_debug_ssd_windows_aarch64_image]: .github/workflows/nightly-os-boot.yml
-[armvirt_release_ssd_windows_aarch64_image]:
-  https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OpenDevicePartnership/patina-qemu/badges/badges/result/armvirt-release-ssd-windows-aarch64-image.json
-[_armvirt_release_ssd_windows_aarch64_image]: .github/workflows/nightly-os-boot.yml
+Unless otherwise stated, the original code and documentation
+of this project are licensed under the Apache License 2.0.
+
+See [LICENSE](LICENSE) for details.
+
+Third-party components, including RustSBI, OpenSBI, Patina, EDK II and Linux, remain subject to their respective licenses and copyright notices.
+

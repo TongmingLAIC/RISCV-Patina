@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="642" viewBox="0 0 760 642" role="img" aria-labelledby="title">
+<title id="title">How DXE services and drivers fit together</title>
+<defs><marker id="tip" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L9 4.5 0 9Z" fill="#111"/></marker></defs>
+<rect width="760" height="642" rx="12" fill="white"/>
+<g font-family="DejaVu Sans, sans-serif" text-anchor="middle" fill="#111">
+<rect x="98" y="24" width="564" height="76" rx="7" fill="#111" stroke="#111" stroke-width="2"/>
+<text x="380.0" y="55" font-size="20" font-weight="700" fill="white">Patina DXE Core</text>
+<text x="380.0" y="82" font-size="18" font-weight="400" fill="white">HOB processing, GCD and system tables</text>
+<rect x="20" y="158" width="350" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="195.0" y="189" font-size="20" font-weight="700" fill="#111">Component dispatcher</text>
+<text x="195.0" y="216" font-size="18" font-weight="400" fill="#111">Typed services and configuration</text>
+<rect x="390" y="158" width="350" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="565.0" y="189" font-size="20" font-weight="700" fill="#111">PI dispatcher</text>
+<text x="565.0" y="216" font-size="18" font-weight="400" fill="#111">FV files and dependency expressions</text>
+<rect x="20" y="273" width="350" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="195.0" y="304" font-size="20" font-weight="700" fill="#111">Native Rust components</text>
+<text x="195.0" y="331" font-size="18" font-weight="400" fill="#111">SystemTableChecksumInstaller</text>
+<rect x="390" y="273" width="350" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="565.0" y="304" font-size="20" font-weight="700" fill="#111">EFI drivers</text>
+<text x="565.0" y="331" font-size="18" font-weight="400" fill="#111">EDK II Metronome and BdsDxe</text>
+<rect x="98" y="407" width="564" height="76" rx="7" fill="white" stroke="#111" stroke-width="2"/>
+<text x="380.0" y="438" font-size="20" font-weight="700" fill="#111">EFI protocol database</text>
+<text x="380.0" y="465" font-size="18" font-weight="400" fill="#111">Install, locate and notify</text>
+<rect x="98" y="542" width="564" height="76" rx="7" fill="#111" stroke="#111" stroke-width="2"/>
+<text x="380.0" y="573" font-size="20" font-weight="700" fill="white">UEFI system table</text>
+<text x="380.0" y="600" font-size="18" font-weight="400" fill="white">Boot Services and selected Runtime Services</text>
+<path d="M195 100 V157" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<text x="243" y="134" font-size="17" font-weight="400" fill="#111">Register</text>
+<path d="M565 100 V157" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<text x="614" y="134" font-size="17" font-weight="400" fill="#111">Discover</text>
+<path d="M195 234 V272" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<path d="M565 234 V272" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<path d="M195 349 V406" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<text x="250" y="383" font-size="17" font-weight="400" fill="#111">Subscribe</text>
+<path d="M565 349 V406" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<text x="610" y="383" font-size="17" font-weight="400" fill="#111">Publish</text>
+<path d="M380 483 V541" fill="none" stroke="#111" stroke-width="2" marker-end="url(#tip)"/>
+<text x="460" y="518" font-size="17" font-weight="400" fill="#111">Update CRC32</text>
+</g></svg>

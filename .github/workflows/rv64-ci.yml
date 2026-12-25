@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+name: RV64 Port CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - rv64
+  pull_request:
+    branches:
+      - rv64
+
+concurrency:
+  group: rv64-ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+      - name: Run host unit tests
+        env:
+          RUST_LOG: warn
+        run: |
+          cargo test -p patina -p patina_internal_cpu -p patina_debugger --lib
+          cargo test -p patina_dxe_core --lib --no-default-features -- --test-threads=1
+
+  uefi-cross-check:
+    name: UEFI cross-arch check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-uefi
+          - aarch64-unknown-uefi
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+      - name: Check UEFI target compilation
+        run: cargo check -p patina -p patina_internal_cpu -p patina_dxe_core -p patina_debugger --target ${{ matrix.target }}
