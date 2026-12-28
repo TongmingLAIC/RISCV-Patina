@@ -8,7 +8,7 @@
 //!
 //! SPDX-License-Identifier: Apache-2.0
 //!
-use alloc::boxed::Box;
+use patina::standard::efi;
 use patina_paging::MemoryAttributes;
 
 use crate::paging::{CacheAttributeSource, PagingError, PatinaPageTable};
@@ -84,7 +84,7 @@ where
 pub fn create_cpu_null_paging<A: PageAllocator + 'static>(
     _page_allocator: A,
 ) -> Result<impl PatinaPageTable, efi::Status> {
-    Err(efi::Status::UNSUPPORTED)
+    Err::<EfiCpuPagingNull<A>, _>(efi::Status::UNSUPPORTED)
 }
 
 /// Open the active page table. Not supported on this architecture.
@@ -95,4 +95,29 @@ pub unsafe fn open_active_cpu_null_paging<A: PageAllocator + 'static>(
     _page_allocator: A,
 ) -> Result<impl PatinaPageTable, PagingError> {
     Err::<EfiCpuPagingNull<A>, _>(PagingError::Unsupported)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
+mod tests {
+    use super::*;
+    use patina_paging::page_allocator::MockPageAllocator;
+
+    #[test]
+    fn test_create_cpu_null_paging_is_unsupported_without_allocation() {
+        let mut allocator = MockPageAllocator::new();
+        allocator.expect_allocate_page().times(0);
+
+        assert_eq!(create_cpu_null_paging(allocator).err(), Some(efi::Status::UNSUPPORTED));
+    }
+
+    #[test]
+    fn test_open_active_cpu_null_paging_is_unsupported_without_allocation() {
+        let mut allocator = MockPageAllocator::new();
+        allocator.expect_allocate_page().times(0);
+
+        // SAFETY: The null implementation always returns an error and does not access page tables.
+        let result = unsafe { open_active_cpu_null_paging(allocator) };
+        assert_eq!(result.err(), Some(PagingError::Unsupported));
+    }
 }
