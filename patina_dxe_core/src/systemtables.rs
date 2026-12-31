@@ -235,6 +235,44 @@ impl EfiRuntimeServicesTable {
     }
 }
 
+/// Checks the actual installed Runtime table and every public entry while ordinary locks remain legal.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn validate_runtime_handoff(
+    mut check: impl FnMut(usize, usize, bool) -> Result<(), patina::error::EfiError>,
+) -> Result<(), patina::error::EfiError> {
+    use patina::error::EfiError;
+    let guard = SYSTEM_TABLE.try_lock().ok_or(EfiError::NotReady)?;
+    let table = guard.as_ref().ok_or(EfiError::NotReady)?;
+    check(table.as_mut_ptr() as usize, size_of::<efi::SystemTable>(), false)?;
+    let services = table.runtime_services();
+    check(services.as_mut_ptr() as usize, size_of::<efi::RuntimeServices>(), false)?;
+    let rt = services.get();
+    if rt.hdr.signature != efi::RUNTIME_SERVICES_SIGNATURE
+        || rt.hdr.header_size as usize != size_of::<efi::RuntimeServices>()
+    {
+        return Err(EfiError::InvalidParameter);
+    }
+    for entry in [
+        rt.get_time as usize,
+        rt.set_time as usize,
+        rt.get_wakeup_time as usize,
+        rt.set_wakeup_time as usize,
+        rt.set_virtual_address_map as usize,
+        rt.convert_pointer as usize,
+        rt.get_variable as usize,
+        rt.get_next_variable_name as usize,
+        rt.set_variable as usize,
+        rt.get_next_high_mono_count as usize,
+        rt.reset_system as usize,
+        rt.update_capsule as usize,
+        rt.query_capsule_capabilities as usize,
+        rt.query_variable_info as usize,
+    ] {
+        check(entry, 1, true)?;
+    }
+    Ok(())
+}
+
 pub struct EfiBootServicesTable {
     boot_services: *mut efi::BootServices,
 }

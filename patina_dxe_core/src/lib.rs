@@ -76,6 +76,8 @@ use alloc::boxed::Box;
 mod allocator;
 mod component_dispatcher;
 mod config_tables;
+#[cfg(any(test, target_arch = "riscv64"))]
+pub use config_tables::rv64_fdt::FdtInfo;
 mod cpu;
 #[cfg(feature = "debugger_reload")]
 mod debugger_reload;
@@ -189,6 +191,25 @@ static DXE_CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// }
 #[cfg_attr(test, mockall::automock)]
 pub trait MemoryInfo {
+    /// Admit structurally validated FDT declarations against independently established platform facts.
+    /// This must not create capabilities from FDT input. The Core checks HOB resource consistency
+    /// first. The default rejects publication; platforms opt in through the existing resource interface.
+    #[cfg(target_arch = "riscv64")]
+    fn validate_fdt(_info: &FdtInfo) -> core::result::Result<(), error::EfiError> {
+        Err(error::EfiError::Unsupported)
+    }
+
+    /// Bounds the platform-retained private FDT source on RV64.
+    ///
+    /// This is a platform resource description, not authority derived from a HOB. The platform
+    /// must keep this immutable normal RAM reserved throughout DXE. The Core independently checks
+    /// the FDT GUID HOB, BootServicesData allocation and readable identity mapping before access.
+    /// `None` fails closed; the Core does not assume a particular machine's physical layout.
+    #[cfg(target_arch = "riscv64")]
+    fn fdt_source_range() -> Option<core::ops::Range<u64>> {
+        None
+    }
+
     /// Informs the core that it should prioritize allocating 32-bit memory when not otherwise specified.
     ///
     /// This should only be used as a workaround in environments where address width bugs exist in uncontrollable
@@ -430,10 +451,11 @@ impl<P: PlatformInfo> Core<P> {
     fn init_memory(&'static self, physical_hob_list: *const c_void) -> *mut c_void {
         log::info!("DXE Core Crate v{DXE_CORE_VERSION}");
 
-        GCD.prioritize_32_bit_memory(P::MemoryInfo::prioritize_32_bit_memory());
-
+        // Install exception handlers before GCD locks can restore TPL and enable interrupts.
         let mut interrupt_manager = cpu::initialize_cpu_subsystem(P::CpuInfo::exception_handlers())
             .expect("Failed to initialize CPU subsystem!");
+
+        GCD.prioritize_32_bit_memory(P::MemoryInfo::prioritize_32_bit_memory());
 
         // For early debugging, the "no_alloc" feature must be enabled in the debugger crate.
         // patina_debugger::initialize(&mut interrupt_manager);
@@ -598,6 +620,10 @@ impl<P: PlatformInfo> Core<P> {
         gcd::init_paging(self.hob_list());
         events::init_events_support(st);
         protocols::init_protocol_support(st);
+        #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+        cpu::rv64_timer::initialize()?;
+        #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+        cpu::rv64_boot::initialize()?;
         misc_boot_services::init_misc_boot_services_support(st);
         config_tables::init_config_tables_support(st);
         runtime::init_runtime_support();
@@ -622,6 +648,14 @@ impl<P: PlatformInfo> Core<P> {
         allocator::install_memory_type_info_table(st).expect("Unable to create Memory Type Info Table");
 
         memory_attributes_table::init_memory_attributes_table_support();
+
+        #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+        config_tables::rv64_fdt::initialize(
+            self.hob_list(),
+            st,
+            P::MemoryInfo::fdt_source_range().ok_or(error::EfiError::Unsupported)?,
+            P::MemoryInfo::validate_fdt,
+        )?;
 
         // The component dispatcher has a TPL_APPLICATION TPLMutex, so we need to drop the TPL_NOTIFY st_guard before
         // attempting to unlock the component dispatcher to prevent TPL inversion
@@ -771,6 +805,74 @@ mod tests {
 
     use super::*;
     use core::{any::Any, sync::atomic::AtomicBool};
+    use patina_internal_cpu::interrupts::{HandlerType, InterruptManager, Interrupts};
+
+    struct InitializationOrderHandler;
+
+    impl InterruptHandler for InitializationOrderHandler {
+        fn handle_interrupt(&'static self, _exception_type: ExceptionType, _context: &mut ExceptionContext) {
+            panic!("The initialization order test must not dispatch an interrupt");
+        }
+    }
+
+    struct MemoryPreferenceRequested;
+
+    #[test]
+    fn test_init_memory_initializes_cpu_before_memory_preference() {
+        with_global_lock(|| {
+            static HANDLERS: [(ExceptionType, &dyn InterruptHandler); 1] = [(0, &InitializationOrderHandler)];
+            static CORE: MockCore = Core::new(patina_ffs_extractors::NullSectionExtractor);
+
+            for enabled in [false, true] {
+                let _cleanup = test_support::StateGuard::new(|| {
+                    let _ = Interrupts::new().unregister_exception_handler(0);
+                });
+                let cpu_context = MockCpuInfo::exception_handlers_context();
+                cpu_context.expect().times(0..=1).return_const(&HANDLERS[..]);
+                let memory_context = MockMemoryInfo::prioritize_32_bit_memory_context();
+                memory_context.expect().times(0..=1).returning(move || {
+                    assert_eq!(
+                        Interrupts::new()
+                            .register_exception_handler(0, HandlerType::Handler(&InitializationOrderHandler)),
+                        Err(error::EfiError::AlreadyStarted)
+                    );
+                    // Host CPU stubs preserve the incoming mask; no GCD TPL restore should have changed it yet.
+                    assert_eq!(patina::arch::interrupts_enabled(), enabled);
+                    std::panic::panic_any(MemoryPreferenceRequested);
+                });
+
+                if enabled {
+                    patina::arch::enable_interrupts();
+                } else {
+                    patina::arch::disable_interrupts();
+                }
+
+                // Stop at the preference query, before init_memory consumes a HOB pointer or initializes the heap.
+                let result = std::panic::catch_unwind(|| CORE.init_memory(ptr::null()));
+                assert!(result.unwrap_err().is::<MemoryPreferenceRequested>());
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn test_init_memory_cpu_failure_precedes_memory_preference() {
+        with_global_lock(|| {
+            static HANDLERS: [(ExceptionType, &dyn InterruptHandler); 1] = [(usize::MAX, &InitializationOrderHandler)];
+            static CORE: MockCore = Core::new(patina_ffs_extractors::NullSectionExtractor);
+            let cpu_context = MockCpuInfo::exception_handlers_context();
+            cpu_context.expect().times(0..=1).return_const(&HANDLERS[..]);
+            let memory_context = MockMemoryInfo::prioritize_32_bit_memory_context();
+            memory_context.expect().times(0..=1).returning(|| std::panic::panic_any(MemoryPreferenceRequested));
+
+            patina::arch::disable_interrupts();
+            let result = std::panic::catch_unwind(|| CORE.init_memory(ptr::null()));
+            let panic = result.unwrap_err();
+            assert!(panic.downcast_ref::<String>().unwrap().starts_with("Failed to initialize CPU subsystem!"));
+            assert!(!patina::arch::interrupts_enabled());
+        })
+        .unwrap();
+    }
 
     #[test]
     fn test_cannot_set_instance_twice() {

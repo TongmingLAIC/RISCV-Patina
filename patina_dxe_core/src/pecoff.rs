@@ -16,6 +16,9 @@ pub mod error;
 pub mod relocation;
 mod resource_directory;
 
+#[cfg(test)]
+mod admission_tests;
+
 #[allow(unused_imports)]
 pub use goblin::pe::section_table::IMAGE_SCN_CNT_CODE;
 
@@ -47,6 +50,9 @@ pub const IMAGE_MACHINE_TYPE_X64: u16 = 0x8664;
 /// PE/COFF Specification Machine Type for `IMAGE_FILE_MACHINE_ARM64` images.
 #[allow(dead_code)]
 pub const IMAGE_MACHINE_TYPE_AARCH64: u16 = 0xAA64;
+/// PE/COFF Specification Machine Type for `IMAGE_FILE_MACHINE_RISCV64` images.
+#[allow(dead_code)]
+pub const IMAGE_MACHINE_TYPE_RISCV64: u16 = goblin::pe::header::COFF_MACHINE_RISCV64;
 
 /// Type containing information about a PE32 image.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -74,6 +80,8 @@ pub struct UefiPeInfo {
     pub reloc_dir: Option<goblin::pe::data_directories::DataDirectory>,
     /// Whether the `NX_COMPAT` DLL Characteristic flag is set
     pub nx_compat: bool,
+    /// Whether the COFF header declares that required base relocations were stripped.
+    pub relocations_stripped: bool,
 }
 
 impl UefiPeInfo {
@@ -103,6 +111,66 @@ impl UefiPeInfo {
         }
     }
 
+    /// Checks machine identity and the UEFI subsystems admitted by the Core image services.
+    /// Parsing alone does not authorize execution on the current architecture.
+    pub(crate) fn validate_for_machine(&self, expected_machine: u16) -> error::Result<()> {
+        if self.machine != expected_machine {
+            return Err(error::Error::UnsupportedMachine(self.machine));
+        }
+        use goblin::pe::subsystem::{
+            IMAGE_SUBSYSTEM_EFI_APPLICATION, IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER,
+            IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER,
+        };
+        if !matches!(
+            self.image_type,
+            IMAGE_SUBSYSTEM_EFI_APPLICATION
+                | IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+                | IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER
+        ) {
+            return Err(error::Error::UnsupportedSubsystem(self.image_type));
+        }
+        Ok(())
+    }
+
+    /// Resolves a file-backed code entry without constructing or calling a function pointer.
+    ///
+    /// This validates image metadata, not executable memory permissions, instruction-cache coherence,
+    /// authentication, or the contents of the instructions. Those remain image-service/platform obligations.
+    pub(crate) fn entry_point_address(&self, base: usize) -> error::Result<usize> {
+        use goblin::pe::section_table::{IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE};
+        let alignment = match self.machine {
+            IMAGE_MACHINE_TYPE_X64 => 1,
+            IMAGE_MACHINE_TYPE_AARCH64 => 4,
+            // RISC-V with the compressed extension has IALIGN=16.
+            IMAGE_MACHINE_TYPE_RISCV64 => 2,
+            machine => return Err(error::Error::UnsupportedMachine(machine)),
+        };
+        let entry = self.entry_point_offset;
+        let end = entry.checked_add(alignment).ok_or(error::Error::AddressOverflow)?;
+        if entry == 0 || end > self.size_of_image as usize {
+            return Err(error::Error::InvalidEntryPoint);
+        }
+        base.checked_add(self.size_of_image as usize).ok_or(error::Error::AddressOverflow)?;
+        let address = base.checked_add(entry).ok_or(error::Error::AddressOverflow)?;
+        if !address.is_multiple_of(alignment)
+            || !self.sections.iter().any(|section| {
+                let size = if section.virtual_size == 0 {
+                    section.size_of_raw_data
+                } else {
+                    section.virtual_size.min(section.size_of_raw_data)
+                };
+                let start = section.virtual_address as usize;
+                section.characteristics & (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)
+                    == (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)
+                    && entry >= start
+                    && end as u64 <= u64::from(section.virtual_address) + u64::from(size)
+            })
+        {
+            return Err(error::Error::InvalidEntryPoint);
+        }
+        Ok(address)
+    }
+
     /// Verifies that every section lies entirely within the loaded image, that is, within `size_of_image`.
     ///
     /// A section occupies `VirtualAddress..VirtualAddress + VirtualSize` of the loaded image, with `VirtualSize`
@@ -117,8 +185,9 @@ impl UefiPeInfo {
     pub fn validate_sections(&self) -> error::Result<()> {
         let image_size = u64::from(self.size_of_image);
         for section in &self.sections {
-            let aligned_virtual_size = patina::align_up(section.virtual_size, self.section_alignment)
-                .map_err(|_| error::Error::BufferTooShort(section.virtual_size as usize, "loaded_image"))?;
+            let aligned_virtual_size =
+                patina::align_up(section.virtual_size.max(section.size_of_raw_data), self.section_alignment)
+                    .map_err(|_| error::Error::BufferTooShort(section.virtual_size as usize, "loaded_image"))?;
 
             let end = u64::from(section.virtual_address) + u64::from(aligned_virtual_size);
             if end > image_size {
@@ -133,6 +202,9 @@ impl UefiPeInfo {
         let mut pe = UefiPeInfo::default();
         let parsed_header = goblin::pe::header::Header::parse(bytes)?;
         let optional_header = parsed_header.optional_header.ok_or(error::Error::NoOptionalHeader)?;
+        if optional_header.standard_fields.magic != goblin::pe::optional_header::MAGIC_64 {
+            return Err(error::Error::UnsupportedOptionalHeader(optional_header.standard_fields.magic));
+        }
 
         let mut section_table_offset = parsed_header.dos_header.pe_pointer as usize
             + SIZEOF_PE32_SIGNATURE
@@ -145,6 +217,8 @@ impl UefiPeInfo {
         pe.entry_point_offset = optional_header.standard_fields.address_of_entry_point as usize;
         pe.image_type = optional_header.windows_fields.subsystem;
         pe.machine = parsed_header.coff_header.machine;
+        pe.relocations_stripped =
+            parsed_header.coff_header.characteristics & goblin::pe::characteristic::IMAGE_FILE_RELOCS_STRIPPED != 0;
         pe.section_alignment = optional_header.windows_fields.section_alignment;
         pe.size_of_image = optional_header.windows_fields.size_of_image;
         pe.sections = sections;
@@ -234,10 +308,10 @@ impl UefiPeInfo {
 /// Returns [`BufferTooShort`](error::Error::BufferTooShort) error if either of the buffers provided are
 /// not large enough to contain the image as specified by the image header.
 ///
-/// ## Panics
-///
-/// Panics if the `loaded_image` buffer is not the same length as the image.
 pub fn load_image(pe_info: &UefiPeInfo, image: &[u8], loaded_image: &mut [u8]) -> error::Result<()> {
+    let loaded_image = loaded_image
+        .get_mut(..pe_info.size_of_image as usize)
+        .ok_or(error::Error::BufferTooShort(pe_info.size_of_image as usize, "loaded_image"))?;
     loaded_image.fill(0);
 
     let size_of_headers = pe_info.size_of_headers;
@@ -252,11 +326,15 @@ pub fn load_image(pe_info: &UefiPeInfo, image: &[u8], loaded_image: &mut [u8]) -
             size = section.size_of_raw_data;
         }
 
+        let dst_end =
+            (section.virtual_address as usize).checked_add(size as usize).ok_or(error::Error::AddressOverflow)?;
+        let src_end =
+            (section.pointer_to_raw_data as usize).checked_add(size as usize).ok_or(error::Error::AddressOverflow)?;
         let dst = loaded_image
-            .get_mut((section.virtual_address as usize)..(section.virtual_address as usize + size as usize))
+            .get_mut((section.virtual_address as usize)..dst_end)
             .ok_or(error::Error::BufferTooShort(size as usize, "loaded_image"))?;
         let src = image
-            .get((section.pointer_to_raw_data as usize)..(section.pointer_to_raw_data as usize + size as usize))
+            .get((section.pointer_to_raw_data as usize)..src_end)
             .ok_or(error::Error::BufferTooShort(size as usize, "image"))?;
         dst.copy_from_slice(src);
     }
@@ -283,61 +361,109 @@ pub fn relocate_image(
     image: &mut [u8],
     prev_reloc_blocks: &[relocation::RelocationBlock],
 ) -> error::Result<Vec<RelocationBlock>> {
-    // Read original image base for future relocations, then update it.
+    // Restrict all directory and fixup accesses to SizeOfImage, even if the caller overallocated.
+    let image = image
+        .get_mut(..pe_info.size_of_image as usize)
+        .ok_or(error::Error::BufferTooShort(pe_info.size_of_image as usize, "image"))?;
+    destination.checked_add(image.len()).ok_or(error::Error::AddressOverflow)?;
     let base = image.pread_with::<u64>(pe_info.image_base_header_field_offset, LE)?;
-    image.pwrite_with::<u64>(destination as u64, pe_info.image_base_header_field_offset, LE)?;
-
     let adjustment = (destination as u64).wrapping_sub(base);
-
-    if adjustment == 0 || pe_info.reloc_dir.is_none() {
+    if adjustment == 0 {
         return Ok(Vec::new());
     }
-
-    let dir = pe_info.reloc_dir.expect("Reloc Dir was not None above.");
+    // PE/COFF distinguishes stripped required relocations from an image with no fixups.
+    // Match EDK II BasePeCoffLib: an empty directory with RELOCS_STRIPPED clear declares
+    // a relocatable image with no base relocations to apply (for example an EFI PIC stub).
+    if pe_info.relocations_stripped {
+        return Err(error::Error::MissingRelocations);
+    }
+    let dir = match pe_info.reloc_dir {
+        Some(dir) if dir.size != 0 => dir,
+        directory
+            if directory.is_none_or(|dir| dir.virtual_address == 0)
+                && prev_reloc_blocks.is_empty()
+                && matches!(
+                    pe_info.image_type,
+                    goblin::pe::subsystem::IMAGE_SUBSYSTEM_EFI_APPLICATION
+                        | goblin::pe::subsystem::IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER
+                ) =>
+        {
+            image.pwrite_with(destination as u64, pe_info.image_base_header_field_offset, LE)?;
+            return Ok(Vec::new());
+        }
+        _ => return Err(error::Error::MissingRelocations),
+    };
+    let dir_end = (dir.virtual_address as usize).checked_add(dir.size as usize).ok_or(error::Error::AddressOverflow)?;
     let relocation_data = image
-        .get((dir.virtual_address as usize)..(dir.virtual_address as usize + dir.size as usize))
+        .get(dir.virtual_address as usize..dir_end)
         .ok_or(error::Error::BufferTooShort(dir.size as usize, "image"))?;
-
     let mut relocation_block = parse_relocation_blocks(relocation_data)?;
+    if relocation_block.is_empty() {
+        return Err(error::Error::MissingRelocations);
+    }
     if !prev_reloc_blocks.is_empty() && relocation_block.len() != prev_reloc_blocks.len() {
         log_debug_assert!("Previous relocation blocks length does not match current relocation blocks length.");
         return Err(error::Error::RelocationBlockLengthMismatch);
     }
-    for (block_idx, reloc_block) in relocation_block.iter_mut().enumerate() {
-        for (reloc_idx, reloc) in reloc_block.relocations.iter_mut().enumerate() {
-            let fixup_type = reloc.type_and_offset >> 12;
-            let fixup = reloc_block.block_header.page_rva as usize + (reloc.type_and_offset & 0xFFF) as usize;
-
-            match fixup_type {
+    // Validate all records before any writes. The owned records cannot be changed by fixups that
+    // overlap the on-image directory. Callers must still discard the image on any relocation error.
+    for (block_idx, block) in relocation_block.iter().enumerate() {
+        let previous = prev_reloc_blocks.get(block_idx);
+        if let Some(previous) = previous
+            && (previous.block_header.page_rva != block.block_header.page_rva
+                || previous.relocations.len() != block.relocations.len())
+        {
+            return Err(error::Error::RelocationBlockLengthMismatch);
+        }
+        for (reloc_idx, reloc) in block.relocations.iter().enumerate() {
+            if let Some(previous) = previous
+                && previous.relocations.get(reloc_idx).map(|r| r.type_and_offset) != Some(reloc.type_and_offset)
+            {
+                return Err(error::Error::RelocationBlockLengthMismatch);
+            }
+            let kind = reloc.type_and_offset >> 12;
+            let width = match kind {
+                IMAGE_REL_BASED_ABSOLUTE => continue,
+                IMAGE_REL_BASED_HIGHLOW if pe_info.machine != IMAGE_MACHINE_TYPE_RISCV64 => 4,
+                IMAGE_REL_BASED_DIR64 => 8,
+                _ => return Err(error::Error::UnsupportedRelocation(kind)),
+            };
+            let fixup = (block.block_header.page_rva as usize)
+                .checked_add((reloc.type_and_offset & 0xFFF) as usize)
+                .ok_or(error::Error::AddressOverflow)?;
+            let end = fixup.checked_add(width).ok_or(error::Error::AddressOverflow)?;
+            image.get(fixup..end).ok_or(error::Error::BufferTooShort(width, "image"))?;
+        }
+    }
+    for (block_idx, block) in relocation_block.iter_mut().enumerate() {
+        for (reloc_idx, reloc) in block.relocations.iter_mut().enumerate() {
+            let fixup = (block.block_header.page_rva as usize)
+                .checked_add((reloc.type_and_offset & 0xFFF) as usize)
+                .ok_or(error::Error::AddressOverflow)?;
+            match reloc.type_and_offset >> 12 {
                 IMAGE_REL_BASED_ABSOLUTE => {}
                 IMAGE_REL_BASED_HIGHLOW => {
                     let value = image.pread_with::<u32>(fixup, LE)?;
                     image.pwrite_with(value.wrapping_add(adjustment as u32), fixup, LE)?;
                 }
                 IMAGE_REL_BASED_DIR64 => {
-                    let mut value = image.pread_with::<u64>(fixup, LE)?;
-                    image.pwrite_with(value.wrapping_add(adjustment), fixup, LE)?;
-
-                    if !prev_reloc_blocks.is_empty() {
-                        let prev_block =
-                            prev_reloc_blocks.get(block_idx).ok_or(error::Error::RelocationBlockLengthMismatch)?;
-                        let prev_reloc =
-                            prev_block.relocations.get(reloc_idx).ok_or(error::Error::RelocationBlockLengthMismatch)?;
-                        if prev_reloc.value != value {
-                            continue;
-                        }
+                    let value = image.pread_with::<u64>(fixup, LE)?;
+                    let adjusted = value.wrapping_add(adjustment);
+                    image.pwrite_with(adjusted, fixup, LE)?;
+                    if let Some(previous) = prev_reloc_blocks.get(block_idx).and_then(|b| b.relocations.get(reloc_idx))
+                        && previous.value != value
+                    {
+                        // Preserve the existing runtime relocation-record convention: a changed value
+                        // is adjusted but is not exported as an unchanged fixup for the runtime driver.
+                        continue;
                     }
-
-                    value = value.wrapping_add(adjustment);
-                    reloc.value = value;
-
-                    let subslice = image.get_mut(fixup..fixup + 8).ok_or(error::Error::BufferTooShort(8, "image"))?;
-                    subslice.copy_from_slice(&value.to_le_bytes()[..]);
+                    reloc.value = adjusted;
                 }
-                _ => return Err(error::Error::UnsupportedRelocation(fixup_type)),
+                _ => unreachable!("relocation types were validated before writing"),
             }
         }
     }
+    image.pwrite_with::<u64>(destination as u64, pe_info.image_base_header_field_offset, LE)?;
     Ok(relocation_block)
 }
 
@@ -366,7 +492,12 @@ pub fn flatten_runtime_relocation_data(relocation_data: &[RelocationBlock]) -> e
         }
     }
 
-    let mut flat_data = Vec::with_capacity_in(size, &crate::allocator::EFI_RUNTIME_SERVICES_DATA_ALLOCATOR);
+    // Even a position-independent runtime image with only ABSOLUTE padding needs
+    // a retained relocation-data address. Vec's zero-capacity dangling pointer
+    // is not runtime-owned storage and fails the real EBS residency contract.
+    // Keep one backing byte for the empty stream; consumers still see zero fixups.
+    let capacity = size.max(1);
+    let mut flat_data = Vec::with_capacity_in(capacity, &crate::allocator::EFI_RUNTIME_SERVICES_DATA_ALLOCATOR);
     for block in relocation_data {
         for reloc in &block.relocations {
             let fixup_type = reloc.type_and_offset >> 12;
@@ -386,7 +517,7 @@ pub fn flatten_runtime_relocation_data(relocation_data: &[RelocationBlock]) -> e
     }
 
     // Double check that the capacity calculation was correct.
-    debug_assert!(flat_data.capacity() == size && flat_data.len() == size);
+    debug_assert!(flat_data.capacity() == capacity && flat_data.len() == size);
     Ok(flat_data.leak())
 }
 
@@ -824,6 +955,39 @@ mod tests {
             expected.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
             expected.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
             assert_eq!(&flattened[..], &expected[..]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn empty_runtime_fixups_retain_a_runtime_allocation() {
+        test_support::with_clean_global_lock(|| {
+            // SAFETY: The global test lock excludes other users while setting up
+            // the GCD and the runtime allocator used by the production function.
+            unsafe {
+                test_support::init_test_gcd(None);
+                test_support::reset_allocators();
+            }
+            for blocks in [
+                vec![],
+                vec![RelocationBlock {
+                    block_header: relocation::BaseRelocationBlockHeader { page_rva: 0, block_size: 12 },
+                    relocations: vec![relocation::Relocation {
+                        type_and_offset: IMAGE_REL_BASED_ABSOLUTE << 12,
+                        value: 0,
+                    }],
+                }],
+            ] {
+                let flattened = flatten_runtime_relocation_data(&blocks).unwrap();
+                assert!(flattened.is_empty());
+                let descriptor = crate::GCD
+                    .get_memory_descriptor_for_address(flattened.as_ptr() as u64, |_, allocated| allocated)
+                    .expect("even an empty fixup buffer must retain runtime-owned storage");
+                assert_eq!(
+                    crate::allocator::memory_type_for_handle(descriptor.image_handle),
+                    Some(patina::standard::efi::RUNTIME_SERVICES_DATA)
+                );
+            }
         })
         .unwrap();
     }

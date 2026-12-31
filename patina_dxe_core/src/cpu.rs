@@ -16,6 +16,10 @@ mod efi_cpu;
 mod hw_interrupt_protocol;
 mod mp_services;
 mod perf_timer;
+#[cfg(any(test, all(target_arch = "riscv64", target_os = "uefi")))]
+pub(crate) mod rv64_boot;
+#[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+pub(crate) mod rv64_timer;
 
 pub(crate) use cpu_arch_protocol::{CpuArchProtocolInstaller, DxeInterruptManager};
 #[cfg(all(target_os = "uefi", target_arch = "aarch64"))]
@@ -143,6 +147,9 @@ pub trait CpuInfo {
 pub fn initialize_cpu_subsystem(
     exception_handlers: &[(ExceptionType, &'static dyn InterruptHandler)],
 ) -> crate::error::Result<Interrupts> {
+    // RV64 activates platform-provided, permanently retained resources through cpu.initialize().
+    // Admission and handler registration errors propagate before the interrupt service is returned.
+    // A failed RV64 initialization is terminal for this boot, not permission to reinstall or reclaim.
     let mut cpu = EfiCpu::default();
     let log_level = log::max_level();
 

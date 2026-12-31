@@ -547,8 +547,27 @@ pub fn init_gcd(physical_hob_list: *const c_void) {
 /// in the `SpinLockedGcd` struct, which is covered by unit tests.
 pub fn init_paging(hob_list: &HobList) {
     let page_allocator = PagingAllocator::new(&GCD);
-    let page_table: Box<dyn PatinaPageTable> =
-        Box::new(create_cpu_paging(page_allocator).expect("Failed to create CPU page table"));
+    let page_table = create_cpu_paging(page_allocator).expect("Failed to create CPU page table");
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    let page_table = {
+        use alloc::vec::Vec;
+        use patina::pi::hob::HobTrait;
+        let mut page_table = page_table;
+        let mut live: Vec<_> = crate::allocator::get_memory_ranges_for_memory_type(efi::BOOT_SERVICES_DATA)
+            .into_iter()
+            .map(|range| range.start as u64..range.end as u64)
+            .collect();
+        page_table.protect_live_ranges(&live).expect("Failed to retain allocator resources");
+        live.clear();
+        for hob in hob_list.iter() {
+            let start = hob.as_ptr::<u8>() as u64;
+            let end = start.checked_add(hob.size() as u64).expect("HOB address overflow");
+            live.push(start..end);
+        }
+        page_table.protect_required_ranges(&live).expect("Failed to retain HOB resources");
+        page_table
+    };
+    let page_table: Box<dyn PatinaPageTable> = Box::new(page_table);
     GCD.init_paging_with(hob_list, page_table);
 }
 

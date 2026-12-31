@@ -7,6 +7,8 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 pub(crate) mod memory_attributes_table;
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) mod rv64_fdt;
 
 use alloc::{boxed::Box, collections::btree_map::BTreeMap, vec};
 use core::{

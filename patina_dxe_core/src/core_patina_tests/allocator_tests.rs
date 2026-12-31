@@ -9,26 +9,35 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::test_support::is_mapped;
+use crate::allocator::EFI_BOOT_SERVICES_DATA_ALLOCATOR;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{
     GCD,
-    allocator::{EFI_BOOT_SERVICES_DATA_ALLOCATOR, STATIC_ALLOCATORS},
+    allocator::STATIC_ALLOCATORS,
     events::{raise_tpl, restore_tpl},
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use alloc::vec::Vec;
+use core::ffi::c_void;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::{
     alloc::{Allocator, Layout},
-    ffi::c_void,
     ops::Range,
 };
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use patina::{UEFI_PAGE_SIZE, pi::dxe_services::GcdMemoryType};
-use patina_test::{patina_test, u_assert, u_assert_eq};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use patina_test::u_assert_eq;
+use patina_test::{patina_test, u_assert};
 // used in the macro, but not directly referenced; causes a warning if patina tests not enabled.
 #[allow(unused)]
 use patina::BinaryGuid;
 #[allow(unused)]
 use patina::standard::efi;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn page_attributes(address: usize) -> Result<u64, &'static str> {
     GCD.get_memory_descriptor_for_address(address as efi::PhysicalAddress, |d, _| {
         d.memory_type != GcdMemoryType::NonExistent
@@ -73,6 +82,7 @@ fn pool_allocations_with_interrupts_disabled_are_unique() -> patina_test::error:
 }
 
 /// Verifies that a pool page is unmapped once every block in it has been freed.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 fn fully_freed_pool_page_is_unmapped() -> patina_test::error::Result {
     // A page sized block occupies an entire page on its own, so freeing it frees the whole page.
@@ -106,6 +116,7 @@ fn fully_freed_pool_page_is_unmapped() -> patina_test::error::Result {
 
 /// Verifies that the allocators do not have memory mapped that they have not handed out, and that the retirement
 /// state tracked by the GCD matches the page table.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[patina_test]
 #[on(event = BinaryGuid(efi::EVENT_GROUP_READY_TO_BOOT))]
 fn unused_pool_memory_is_unmapped() -> patina_test::error::Result {
@@ -124,6 +135,7 @@ fn unused_pool_memory_is_unmapped() -> patina_test::error::Result {
 }
 
 /// Confirms every pool page is mapped unless the GCD has it marked as retired, returning the number of retired pages.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn check_pool_pages(ranges: &[Range<efi::PhysicalAddress>]) -> Result<usize, &'static str> {
     let mut unmapped_pages = 0;
 
@@ -140,3 +152,12 @@ fn check_pool_pages(ranges: &[Range<efi::PhysicalAddress>]) -> Result<usize, &'s
 
     Ok(unmapped_pages)
 }
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(fully_freed_pool_page_is_unmapped);
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+paging_test_unavailable!(
+    #[on(event = BinaryGuid(efi::EVENT_GROUP_READY_TO_BOOT))]
+    unused_pool_memory_is_unmapped
+);

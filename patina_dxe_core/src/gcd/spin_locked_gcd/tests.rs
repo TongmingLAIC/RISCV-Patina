@@ -1225,6 +1225,7 @@ fn test_set_memory_space_attributes_with_invalid_parameters() {
     with_locked_state(|| {
         let mut gcd = GCD {
             memory_blocks: Rbt::new(),
+            efi_memory_map: EfiMemoryMapState::new(),
             maximum_address: 0,
             allocate_memory_space_fn: GCD::allocate_memory_space_internal,
             free_memory_space_fn: GCD::free_memory_space,
@@ -4536,5 +4537,139 @@ fn test_allocate_memory_space_unaligned() {
             None,
         );
         assert_eq!(res, Err(EfiError::InvalidParameter));
+    });
+}
+
+#[test]
+fn map_key_generation_exhaustion_is_sticky() {
+    let mut state = EfiMemoryMapState::new();
+    state.generation = Some(usize::MAX);
+    state.issued_key = Some(usize::MAX);
+    assert_eq!(state.validate(usize::MAX), Ok(()));
+    state.changed();
+    assert_eq!(state.generation, None);
+    for key in [0, 1, usize::MAX] {
+        assert_eq!(state.validate(key), Err(EfiError::InvalidParameter));
+    }
+    state.changed();
+    assert_eq!(state.generation, None);
+}
+
+#[test]
+fn map_key_real_gcd_change_exhausts_and_blocks_next_mutation() {
+    with_locked_state(|| {
+        let (mut gcd, _) = create_gcd();
+        gcd.efi_memory_map.generation = Some(usize::MAX);
+        gcd.efi_memory_map.issued_key = Some(usize::MAX);
+        // SAFETY: synthetic aligned GCD descriptors are never dereferenced in this test.
+        unsafe { gcd.add_memory_space(GcdMemoryType::Reserved, 0x200000, UEFI_PAGE_SIZE, 0) }.unwrap();
+        assert_eq!(gcd.efi_memory_map.generation, None);
+        assert_eq!(gcd.efi_memory_map.validate(usize::MAX), Err(EfiError::InvalidParameter));
+        let count = gcd.memory_descriptor_count();
+        // SAFETY: synthetic descriptors are not dereferenced; exhausted state must reject this addition.
+        let result = unsafe { gcd.add_memory_space(GcdMemoryType::Reserved, 0x300000, UEFI_PAGE_SIZE, 0) };
+        assert_eq!(result, Err(EfiError::OutOfResources));
+        assert_eq!(gcd.memory_descriptor_count(), count);
+    });
+}
+
+#[test]
+fn map_key_freeze_rejects_region_add_and_unfreeze_invalidates() {
+    with_locked_state(|| {
+        let (mut gcd, _) = create_gcd();
+        let key = gcd.efi_memory_map.generation.unwrap();
+        gcd.efi_memory_map.issued_key = Some(key);
+        gcd.lock_memory_space();
+        // SAFETY: synthetic descriptors are not dereferenced; frozen state must reject this addition.
+        let result = unsafe { gcd.add_memory_space(GcdMemoryType::Reserved, 0x200000, UEFI_PAGE_SIZE, 0) };
+        assert_eq!(result, Err(EfiError::AccessDenied));
+        assert_eq!(gcd.efi_memory_map.validate(key), Ok(()));
+        gcd.unlock_memory_space();
+        // SAFETY: aligned synthetic descriptors are only tracked by the test GCD.
+        unsafe { gcd.add_memory_space(GcdMemoryType::Reserved, 0x200000, UEFI_PAGE_SIZE, 0) }.unwrap();
+        assert_eq!(gcd.efi_memory_map.validate(key), Err(EfiError::InvalidParameter));
+        gcd.remove_memory_space(0x200000, UEFI_PAGE_SIZE).unwrap();
+        assert_eq!(gcd.efi_memory_map.validate(key), Err(EfiError::InvalidParameter));
+    });
+}
+
+#[test]
+fn runtime_exit_page_query_projects_real_runtime_owner_and_preserves_freeze_key() {
+    with_locked_state(|| {
+        let gcd = SpinLockedGcd::new(None);
+        gcd.init(48, 16);
+        // SAFETY: get_memory returns a live test-owned region with sufficient alignment slack.
+        let memory = unsafe { get_memory(MEMORY_BLOCK_SLICE_SIZE * 3) };
+        let address = align_up(memory.as_ptr() as usize, UEFI_PAGE_SIZE).unwrap();
+        // SAFETY: The registered range lies entirely inside the live test allocation.
+        unsafe {
+            gcd.init_memory_blocks(
+                GcdMemoryType::SystemMemory,
+                address,
+                MEMORY_BLOCK_SLICE_SIZE * 2,
+                efi::MEMORY_WB | efi::MEMORY_XP,
+                efi::MEMORY_WB | efi::MEMORY_RUNTIME | efi::MEMORY_ACCESS_MASK,
+            )
+            .unwrap();
+        }
+        let handle = crate::allocator::EFI_RUNTIME_SERVICES_CODE_ALLOCATOR.handle();
+        let address = gcd
+            .memory
+            .lock()
+            .allocate_memory_space(
+                AllocateType::BottomUp(None),
+                GcdMemoryType::SystemMemory,
+                UEFI_PAGE_SHIFT,
+                UEFI_PAGE_SIZE,
+                handle,
+                None,
+            )
+            .unwrap();
+        gcd.memory
+            .lock()
+            .set_memory_space_attributes(address, UEFI_PAGE_SIZE, efi::MEMORY_WB | efi::MEMORY_XP)
+            .unwrap();
+        let active = MemoryAttributes::Writeback | MemoryAttributes::ExecuteProtect;
+        let table = Rc::new(RefCell::new(MockPageTable::new()));
+        table.borrow_mut().map_memory_region(address as u64, UEFI_PAGE_SIZE as u64, active).unwrap();
+        *gcd.page_table.lock() = Some(Box::new(MockPageTableWrapper::new(Rc::clone(&table))));
+        let descriptor = gcd.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap();
+        assert_eq!(descriptor.attributes & efi::MEMORY_RUNTIME, 0);
+        assert_eq!(memory_type_for_handle(descriptor.image_handle), Some(efi::RUNTIME_SERVICES_CODE));
+        gcd.lock_memory_space();
+        let before = {
+            let memory = gcd.memory.lock();
+            (
+                memory.efi_memory_map.generation,
+                memory.efi_memory_map.issued_key,
+                memory.efi_memory_map.frozen,
+                memory.memory_descriptor_count(),
+            )
+        };
+        assert_eq!(gcd.runtime_image_page_attributes(address), Ok(descriptor.attributes | efi::MEMORY_RUNTIME));
+        let after = {
+            let memory = gcd.memory.lock();
+            (
+                memory.efi_memory_map.generation,
+                memory.efi_memory_map.issued_key,
+                memory.efi_memory_map.frozen,
+                memory.memory_descriptor_count(),
+            )
+        };
+        assert_eq!(before, after);
+        assert_eq!(table.borrow().get_mapped_regions().len(), 1);
+        assert_eq!(gcd.get_memory_descriptor_for_address(address as u64, |_, _| true).unwrap(), descriptor);
+        table
+            .borrow_mut()
+            .map_memory_region(
+                address as u64,
+                UEFI_PAGE_SIZE as u64,
+                MemoryAttributes::Writeback | MemoryAttributes::ReadOnly,
+            )
+            .unwrap();
+        assert_eq!(gcd.runtime_image_page_attributes(address), Err(EfiError::AccessDenied));
+        *gcd.page_table.lock() = None;
+        assert_eq!(gcd.runtime_image_page_attributes(address), Err(EfiError::NotReady));
+        gcd.unlock_memory_space();
     });
 }

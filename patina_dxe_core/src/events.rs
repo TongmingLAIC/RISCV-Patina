@@ -26,6 +26,48 @@ use crate::{
 pub static EVENT_DB: SpinLockedEventDb = SpinLockedEventDb::new();
 
 static CURRENT_TPL: AtomicUsize = AtomicUsize::new(efi::TPL_APPLICATION);
+// Covers dequeued notifications through callback return, including nested dispatch.
+static CALLBACK_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+struct CallbackScope;
+
+impl CallbackScope {
+    fn enter() -> Self {
+        CALLBACK_DEPTH.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CallbackScope {
+    fn drop(&mut self) {
+        CALLBACK_DEPTH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Checks the public EBS calling context before signals or partial shutdown.
+pub(crate) fn require_ebs_context() -> Result<(), patina::error::EfiError> {
+    if CURRENT_TPL.load(Ordering::SeqCst) != efi::TPL_APPLICATION {
+        return Err(patina::error::EfiError::InvalidParameter);
+    }
+    if CALLBACK_DEPTH.load(Ordering::SeqCst) != 0 {
+        return Err(patina::error::EfiError::NotReady);
+    }
+    Ok(())
+}
+
+/// Checks completion separately from signaling and dequeueing. The caller must
+/// stop asynchronous producers before using this observation for final commit.
+pub(crate) fn require_ebs_notifications_complete() -> Result<(), patina::error::EfiError> {
+    require_ebs_context()?;
+    let old_tpl = raise_tpl(efi::TPL_HIGH_LEVEL);
+    let complete = EVENT_DB.notifications_complete();
+    restore_tpl(old_tpl);
+    if !complete || CALLBACK_DEPTH.load(Ordering::SeqCst) != 0 {
+        return Err(patina::error::EfiError::NotReady);
+    }
+    Ok(())
+}
+
 static SYSTEM_TIME: AtomicU64 = AtomicU64::new(0);
 static TIMER_ARCH_READY: AtomicBool = AtomicBool::new(false);
 
@@ -149,6 +191,20 @@ unsafe extern "efiapi" fn wait_for_event(
     event_array: *mut efi::Event,
     out_index: *mut usize,
 ) -> efi::Status {
+    // SAFETY: The private implementation has the same pointer validity contract.
+    unsafe { wait_for_event_with_sleep(number_of_events, event_array, out_index, arch::enable_interrupts_and_sleep) }
+}
+
+/// Shared wait loop; the injected sleep operation permits deterministic host interleavings.
+///
+/// # Safety
+/// The event array and optional output must satisfy `wait_for_event`'s pointer contract.
+unsafe fn wait_for_event_with_sleep(
+    number_of_events: usize,
+    event_array: *mut efi::Event,
+    out_index: *mut usize,
+    mut sleep: impl FnMut(),
+) -> efi::Status {
     if number_of_events == 0 || event_array.is_null() {
         return efi::Status::INVALID_PARAMETER;
     }
@@ -191,8 +247,54 @@ unsafe extern "efiapi" fn wait_for_event(
         // function to avoid exposing the idle event to outside consumers (this event group is not specified in UEFI or
         // PI specs). In the event that a need arises to expose the idle event to consumers outside of Patina, it can be
         // signaled here.
-        arch::enable_interrupts_and_sleep();
+        #[cfg(any(target_arch = "riscv64", test))]
+        sleep_if_idle(
+            (0..number_of_events).map(|index| {
+                // SAFETY: The caller guarantees the entire event array, including unaligned entries.
+                unsafe { event_array.add(index).read_unaligned() }
+            }),
+            &mut sleep,
+        );
+        #[cfg(not(any(target_arch = "riscv64", test)))]
+        sleep();
     }
+}
+
+/// Single-hart check-to-sleep handoff. The normal `CheckEvent` scan has already run
+/// wait notifications at APPLICATION. No callback or producer may run between the
+/// final observation and masked WFI; locally enabled pending IRQs must wake WFI.
+#[cfg(any(target_arch = "riscv64", test))]
+fn sleep_if_idle(events: impl Iterator<Item = efi::Event>, sleep: impl FnOnce()) {
+    struct RestoreTpl(efi::Tpl);
+    impl Drop for RestoreTpl {
+        fn drop(&mut self) {
+            restore_tpl(self.0);
+        }
+    }
+
+    debug_assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_APPLICATION);
+    let restore = RestoreTpl(raise_tpl(efi::TPL_HIGH_LEVEL));
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    crate::cpu::rv64_timer::drain();
+    if EVENT_DB.wait_has_pending(events) {
+        // Drop restores TPL, dispatches deferred notifications and enables IRQs.
+        return;
+    }
+
+    // All DB guards were released at HIGH_LEVEL, so SIE is still masked. No
+    // notifications are pending. Lower only the logical TPL here, NOT via
+    // restore_tpl: enabling IRQs before WFI would reopen the lost-wakeup window.
+    // The SDK enables delivery after WFI, so handlers see APPLICATION, not HIGH_LEVEL.
+    // This is not an SMP protocol: another hart/DMA producer requires a wake mechanism.
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    // SAFETY: All final-check DB guards are released, SIE remains clear, and this
+    // synchronous window lowers only logical TPL before WFI. No lock crosses sleep.
+    let _idle = unsafe { patina_internal_cpu::interrupts::rv64_platform::prepare_idle() }
+        .expect("Invalid retained RV64 timer state");
+    CURRENT_TPL.store(restore.0, Ordering::SeqCst);
+    sleep();
+    // Sleep may return without any event. Drop restores the caller's state even
+    // on host-test unwinding; the wait loop must still consume via CheckEvent.
 }
 
 /// Checks whether an event is in the signaled state.
@@ -295,13 +397,27 @@ pub extern "efiapi" fn raise_tpl(new_tpl: efi::Tpl) -> efi::Tpl {
 /// No incoming parameters are dereferenced, so this is not marked `unsafe`.
 pub extern "efiapi" fn restore_tpl(new_tpl: efi::Tpl) {
     let prev_tpl = CURRENT_TPL.fetch_min(new_tpl, Ordering::SeqCst);
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    let timer_work = if new_tpl < efi::TPL_HIGH_LEVEL {
+        // Even an equal-TPL restore after WFI must service deferred hard IRQ time.
+        // The prior mutex guard has already unlocked; normal-stack allocation is legal.
+        arch::disable_interrupts();
+        CURRENT_TPL.store(efi::TPL_HIGH_LEVEL, Ordering::SeqCst);
+        let work = crate::cpu::rv64_timer::drain();
+        CURRENT_TPL.store(new_tpl, Ordering::SeqCst);
+        work
+    } else {
+        false
+    };
+    #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+    let timer_work = false;
 
     assert!(
         new_tpl <= prev_tpl,
         "Invalid attempt to restore TPL to higher value. New TPL: {new_tpl:#x?}, Prev TPL: {prev_tpl:#x?}"
     );
 
-    if new_tpl < prev_tpl {
+    if new_tpl < prev_tpl || timer_work {
         // loop over any pending event notifications. Note: more notifications can be queued in the course of servicing
         // the current set of notifies; this will continue looping as long as there are any pending notifications, even
         // if they were queued after the loop started.
@@ -325,6 +441,7 @@ pub extern "efiapi" fn restore_tpl(new_tpl: efi::Tpl) {
             let Some(event) = event else {
                 break; /* no pending events */
             };
+            let _callback = CallbackScope::enter();
             if event.notify_tpl < efi::TPL_HIGH_LEVEL {
                 arch::enable_interrupts();
             } else {
@@ -366,7 +483,8 @@ extern "efiapi" fn timer_available_callback(event: efi::Event, _context: *mut c_
             let timer_arch_ptr = timer_arch_ptr.cast::<timer::TimerProtocol>();
             // SAFETY: timer_arch_ptr was successfully returned from locate_protocol.
             let timer_arch = unsafe { &*(timer_arch_ptr) };
-            (timer_arch.register_handler)(timer_arch_ptr, timer_tick);
+            let status = (timer_arch.register_handler)(timer_arch_ptr, timer_tick);
+            assert_eq!(status, efi::Status::SUCCESS, "Unable to register timer handler");
             TIMER_ARCH_READY.store(true, Ordering::SeqCst);
             if let Err(status_err) = EVENT_DB.close_event(event) {
                 log::warn!("Could not close event for timer_available_callback due to error {status_err}");
@@ -439,6 +557,152 @@ mod tests {
     static NOTIFY_CALLED: AtomicBool = AtomicBool::new(false);
     extern "efiapi" fn tracking_notify(_event: efi::Event, _context: *mut c_void) {
         NOTIFY_CALLED.store(true, Ordering::SeqCst);
+    }
+
+    fn plain_wait_event() -> efi::Event {
+        EVENT_DB.create_event(0, efi::TPL_APPLICATION, None, None, None).expect("wait event")
+    }
+
+    #[test]
+    fn sleep_handoff_ready_event_is_not_consumed() {
+        with_locked_state(|| {
+            let event = plain_wait_event();
+            assert_eq!(signal_event(event), efi::Status::SUCCESS);
+            sleep_if_idle(core::iter::once(event), || panic!("ready event must not sleep"));
+            assert!(arch::interrupts_enabled());
+            assert_eq!(check_event(event), efi::Status::SUCCESS);
+            assert_eq!(check_event(event), efi::Status::NOT_READY);
+            assert_eq!(close_event(event), efi::Status::SUCCESS);
+        });
+    }
+
+    #[test]
+    fn sleep_handoff_observes_signal_after_normal_scan() {
+        with_locked_state(|| {
+            let event = plain_wait_event();
+            assert_eq!(check_event(event), efi::Status::NOT_READY);
+            // Real synchronous producer in the last normal-scan/final-check interval.
+            assert_eq!(signal_event(event), efi::Status::SUCCESS);
+            sleep_if_idle(core::iter::once(event), || panic!("final check missed signal"));
+            assert_eq!(check_event(event), efi::Status::SUCCESS);
+            close_event(event);
+        });
+    }
+
+    #[test]
+    fn sleep_handoff_spurious_return_rescans_real_event() {
+        with_locked_state(|| {
+            let mut event =
+                EVENT_DB.create_event(efi::EVT_TIMER, efi::TPL_APPLICATION, None, None, None).expect("timer event");
+            let mut sleeps = 0;
+            let mut index = usize::MAX;
+            // SAFETY: The one-entry array and output are valid for the whole synchronous call.
+            let result = unsafe {
+                wait_for_event_with_sleep(1, &raw mut event, &raw mut index, || {
+                    assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_APPLICATION);
+                    assert!(!arch::interrupts_enabled(), "lock release must keep delivery masked");
+                    sleeps += 1;
+                    arch::enable_interrupts();
+                    if sleeps == 2 {
+                        // Model delivery AFTER masked sleep, using the real timer producer.
+                        EVENT_DB.set_timer(event, TimerDelay::Relative, Some(1), None).expect("timer");
+                        EVENT_DB.timer_tick(1);
+                    }
+                })
+            };
+            assert_eq!(result, efi::Status::SUCCESS);
+            assert_eq!(index, 0);
+            assert_eq!(sleeps, 2, "first wake without an event must not return success");
+            assert!(arch::interrupts_enabled());
+            close_event(event);
+        });
+    }
+
+    #[test]
+    fn sleep_handoff_pending_irq_is_delivered_only_after_masked_sleep() {
+        with_locked_state(|| {
+            let mut event = plain_wait_event();
+            let mut index = usize::MAX;
+            let mut sleeps = 0;
+            // SAFETY: Both pointers refer to live, test-owned stack slots.
+            let result = unsafe {
+                wait_for_event_with_sleep(1, &raw mut event, &raw mut index, || {
+                    assert!(!arch::interrupts_enabled());
+                    assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_APPLICATION);
+                    sleeps += 1;
+                    // Host models a pending IRQ; only Guest evidence proves hardware WFI.
+                    // No handler may consume pending before the masked sleep boundary.
+                    arch::enable_interrupts();
+                    assert_eq!(signal_event(event), efi::Status::SUCCESS);
+                })
+            };
+            assert_eq!(result, efi::Status::SUCCESS);
+            assert_eq!(sleeps, 1);
+            assert_eq!(index, 0);
+            close_event(event);
+        });
+    }
+
+    extern "efiapi" fn signal_waiter(_event: efi::Event, context: *mut c_void) {
+        assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_CALLBACK);
+        assert_eq!(signal_event(context), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn sleep_handoff_wait_callback_signals_previously_scanned_event() {
+        with_locked_state(|| {
+            let first = plain_wait_event();
+            let notify = EVENT_DB
+                .create_event(efi::EVT_NOTIFY_WAIT, efi::TPL_CALLBACK, Some(signal_waiter), Some(first), None)
+                .expect("wait notify");
+            let mut events = [first, notify];
+            let mut index = usize::MAX;
+            // The normal scan sees first as NOT_READY, then CheckEvent(notify)
+            // dispatches a real wait notification which signals first. Final
+            // preparation must catch it without consuming it or entering sleep.
+            // SAFETY: The event array and output are valid test-owned objects.
+            let result = unsafe {
+                wait_for_event_with_sleep(2, events.as_mut_ptr(), &raw mut index, || {
+                    panic!("callback already signaled a previously scanned event");
+                })
+            };
+            assert_eq!(result, efi::Status::SUCCESS);
+            assert_eq!(index, 0);
+            assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_APPLICATION);
+            assert!(arch::interrupts_enabled());
+            close_event(notify);
+            close_event(first);
+        });
+    }
+
+    #[test]
+    fn sleep_handoff_invalid_or_closed_event_never_sleeps() {
+        with_locked_state(|| {
+            let event = plain_wait_event();
+            close_event(event);
+            for invalid in [event, ptr::null_mut()] {
+                sleep_if_idle(core::iter::once(invalid), || panic!("invalid handle must not sleep"));
+                assert_eq!(check_event(invalid), efi::Status::INVALID_PARAMETER);
+                assert_eq!(EVENT_DB.read_and_clear_signaled(invalid), Err(patina::error::EfiError::InvalidParameter));
+            }
+        });
+    }
+
+    #[test]
+    fn sleep_handoff_unwind_restores_tpl_and_interrupts() {
+        with_locked_state(|| {
+            let event = plain_wait_event();
+            let result = std::panic::catch_unwind(|| {
+                sleep_if_idle(core::iter::once(event), || {
+                    assert!(!arch::interrupts_enabled());
+                    panic!("test sleep unwind");
+                });
+            });
+            assert!(result.is_err());
+            assert_eq!(CURRENT_TPL.load(Ordering::SeqCst), efi::TPL_APPLICATION);
+            assert!(arch::interrupts_enabled());
+            close_event(event);
+        });
     }
 
     #[test]
@@ -1209,3 +1473,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "events/ebs_tests.rs"]
+mod ebs_tests;

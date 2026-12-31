@@ -85,6 +85,31 @@ pub fn init_runtime_support() {
         .expect("Failed to register protocol notify on runtime protocol.");
 }
 
+/// A bounded EBS-tail write prepared while ordinary admission and locks are still available.
+/// It owns no allocation, has no destructor, and cannot invoke callbacks or SDK dispatch.
+#[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+pub(crate) struct PreparedRuntimeFinalization(*mut runtime::RuntimeProtocol);
+
+#[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+pub(crate) fn prepare_runtime_finalization() -> Result<PreparedRuntimeFinalization, EfiError> {
+    let data = RUNTIME_DATA.try_lock().ok_or(EfiError::NotReady)?;
+    Ok(PreparedRuntimeFinalization(data.runtime_arch_ptr))
+}
+
+#[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+impl PreparedRuntimeFinalization {
+    /// # Safety
+    /// The real EBS tail must have drained callbacks and retain the prepared protocol storage,
+    /// with no further protocol database mutation until this write completes.
+    pub(crate) unsafe fn commit(self) {
+        if !self.0.is_null() {
+            // SAFETY: Preparation captured the installed protocol; the EBS coordinator guarantees
+            // retained storage and exclusive transition ordering without a lock or callback here.
+            unsafe { (*self.0).at_runtime.store(true, core::sync::atomic::Ordering::Relaxed) };
+        }
+    }
+}
+
 pub fn finalize_runtime_support() {
     let data = RUNTIME_DATA.lock();
     if !data.runtime_arch_ptr.is_null() {
@@ -171,6 +196,101 @@ pub fn remove_runtime_image(image_handle: efi::Handle) -> Result<(), EfiError> {
     Ok(())
 }
 
+/// Checks the active mapping and allocator ownership of a retained Runtime range.
+/// Runtime PE data may share its image's RuntimeServicesCode allocation; page permissions,
+/// rather than the allocation's name, distinguish writable data from executable code.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) fn validate_resident_range(
+    address: usize,
+    length: usize,
+    executable: bool,
+    mut attributes: impl FnMut(usize) -> Result<u64, EfiError>,
+) -> Result<(), EfiError> {
+    if address == 0 || length == 0 {
+        return Err(EfiError::InvalidParameter);
+    }
+    let last = address.checked_add(length - 1).ok_or(EfiError::InvalidParameter)?;
+    let page_size = patina::UEFI_PAGE_SIZE;
+    let first_page = address & !(page_size - 1);
+    let last_page = last & !(page_size - 1);
+    for page in (first_page..=last_page).step_by(page_size) {
+        let attr = attributes(page)?;
+        let access = if executable { efi::MEMORY_RO } else { efi::MEMORY_XP };
+        if attr & efi::MEMORY_RUNTIME == 0
+            || attr & efi::CACHE_ATTRIBUTE_MASK != efi::MEMORY_WB
+            || attr & efi::MEMORY_ACCESS_MASK != access
+        {
+            return Err(EfiError::Unsupported);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_arch = "riscv64"))]
+fn validate_event_contract(
+    event: &runtime::EventEntry,
+    mut code: impl FnMut(usize) -> Result<(), EfiError>,
+) -> Result<(), EfiError> {
+    // These records are dispatched only by SetVirtualAddressMap, never by the EBS event queue.
+    // Non-null contexts and other runtime event classes need a separate dependency contract.
+    if event.event_type != efi::EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE
+        || !matches!(event.notify_tpl, efi::TPL_CALLBACK | efi::TPL_NOTIFY)
+        || !event.context.is_null()
+        || (event.event as usize) & (1usize << (usize::BITS - 1)) == 0
+    {
+        return Err(EfiError::Unsupported);
+    }
+    code(event.notify_function as usize)
+}
+
+/// Validates the bounded Runtime metadata contract used by the current RV64 EBS path.
+/// The dispatcher separately validates retained image sections and relocation targets.
+/// As with DXE dispatch, installed Runtime drivers are trusted firmware; residency checks
+/// do not establish the correctness of arbitrary driver code or its private object graph.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn validate_handoff_contract() -> Result<(), EfiError> {
+    let data = RUNTIME_DATA.try_lock().ok_or(EfiError::NotReady)?;
+    let runtime_arch_ptr = core::ptr::NonNull::new(data.runtime_arch_ptr).ok_or(EfiError::NotReady)?;
+    let check_range = |address, length, executable| {
+        validate_resident_range(address, length, executable, |page| crate::GCD.runtime_image_page_attributes(page))
+    };
+    check_range(runtime_arch_ptr.as_ptr() as usize, size_of::<runtime::RuntimeProtocol>(), false)?;
+    // SAFETY: Protocol notification supplies a live installed RuntimeProtocol. Its entire
+    // storage was just checked against active writable Runtime mappings under the data lock.
+    let protocol = unsafe { runtime_arch_ptr.as_ref() };
+    if protocol.at_runtime.load(core::sync::atomic::Ordering::Acquire)
+        || protocol.virtual_mode.load(core::sync::atomic::Ordering::Acquire)
+    {
+        return Err(EfiError::AlreadyStarted);
+    }
+    let check_code = |address: usize| {
+        if !data.runtime_images.iter().any(|image| {
+            let base = image.image_base as usize;
+            base.checked_add(image.image_size as usize).is_some_and(|end| base <= address && address < end)
+        }) {
+            return Err(EfiError::Unsupported);
+        }
+        check_range(address, 1, true)
+    };
+    for image in &data.runtime_images {
+        if image.image_base.is_null() || image.image_size == 0 || image.relocation_data.is_null() {
+            return Err(EfiError::InvalidParameter);
+        }
+        check_range(core::ptr::from_ref(image) as usize, size_of::<runtime::ImageEntry>(), false)?;
+        check_range(image.relocation_data as usize, 1, false)?;
+    }
+    for event in &data.runtime_events {
+        check_range(core::ptr::from_ref(event) as usize, size_of::<runtime::EventEntry>(), false)?;
+        validate_event_contract(event, check_code)?;
+    }
+    crate::systemtables::validate_runtime_handoff(|address, length, executable| {
+        if executable {
+            check_code(address)?;
+        }
+        check_range(address, length, executable)
+    })
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
@@ -232,6 +352,56 @@ mod tests {
             f();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn runtime_range_checks_every_page_and_rejects_boot_or_wx() {
+        let resident = efi::MEMORY_RUNTIME | efi::MEMORY_WB;
+        let mut pages = alloc::vec::Vec::new();
+        assert_eq!(
+            validate_resident_range(0x1ff8, 16, false, |page| {
+                pages.push(page);
+                Ok(resident | efi::MEMORY_XP)
+            }),
+            Ok(())
+        );
+        assert_eq!(pages, alloc::vec![0x1000, 0x2000]);
+        assert_eq!(validate_resident_range(0x1000, 8, true, |_| Ok(resident | efi::MEMORY_RO)), Ok(()));
+        for attributes in [efi::MEMORY_WB | efi::MEMORY_RO, resident, resident | efi::MEMORY_RO | efi::MEMORY_XP] {
+            assert_eq!(validate_resident_range(0x1000, 8, true, |_| Ok(attributes)), Err(EfiError::Unsupported));
+        }
+        assert_eq!(
+            validate_resident_range(usize::MAX, 2, false, |_| panic!("overflow must precede query")),
+            Err(EfiError::InvalidParameter)
+        );
+        assert_eq!(
+            validate_resident_range(0, 8, false, |_| panic!("null must precede query")),
+            Err(EfiError::InvalidParameter)
+        );
+        assert_eq!(validate_resident_range(0x1000, 8, false, |_| Err(EfiError::NoMapping)), Err(EfiError::NoMapping));
+    }
+
+    #[test]
+    fn runtime_event_requires_va_class_null_context_and_resident_callback() {
+        let mut event = new_event(1usize << (usize::BITS - 1));
+        event.event_type = efi::EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE;
+        event.notify_tpl = efi::TPL_NOTIFY;
+        assert_eq!(validate_event_contract(&event, |_| Ok(())), Ok(()));
+        assert_eq!(validate_event_contract(&event, |_| Err(EfiError::AccessDenied)), Err(EfiError::AccessDenied));
+        event.context = core::ptr::dangling_mut();
+        assert_eq!(validate_event_contract(&event, |_| panic!("context must reject")), Err(EfiError::Unsupported));
+        event.context = ptr::null_mut();
+        event.event_type = efi::EVT_RUNTIME | efi::EVT_NOTIFY_SIGNAL;
+        assert_eq!(validate_event_contract(&event, |_| panic!("event class must reject")), Err(EfiError::Unsupported));
+        event.event_type = efi::EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE;
+        event.notify_tpl = efi::TPL_HIGH_LEVEL;
+        assert_eq!(validate_event_contract(&event, |_| panic!("TPL must reject")), Err(EfiError::Unsupported));
+        event.notify_tpl = efi::TPL_CALLBACK;
+        event.event = 1usize as efi::Event;
+        assert_eq!(
+            validate_event_contract(&event, |_| panic!("untagged handle must reject")),
+            Err(EfiError::Unsupported)
+        );
     }
 
     #[test]

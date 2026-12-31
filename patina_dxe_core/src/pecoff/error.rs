@@ -21,6 +21,20 @@ pub enum Error {
     BadSignature(u16),
     /// The parsed `PeCoff` image does not contain an Optional Header.
     NoOptionalHeader,
+    /// Only PE32+ optional headers are supported.
+    UnsupportedOptionalHeader(u16),
+    /// The image machine does not match the executing architecture.
+    UnsupportedMachine(u16),
+    /// The image is not a UEFI application, boot service driver, or runtime driver.
+    UnsupportedSubsystem(u16),
+    /// The entry does not name an aligned, file-backed instruction in an executable code section.
+    InvalidEntryPoint,
+    /// An image address or range cannot be represented.
+    AddressOverflow,
+    /// Rebasing requires a nonempty base relocation directory.
+    MissingRelocations,
+    /// A relocation block has an invalid size or extends beyond its directory.
+    InvalidRelocationBlock,
     /// The parsed relocation blocks do not match a previous call to `relocate_image`.
     /// Indicates caller error or image corruption.
     RelocationBlockLengthMismatch,

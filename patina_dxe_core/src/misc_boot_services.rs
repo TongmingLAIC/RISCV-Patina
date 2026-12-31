@@ -100,22 +100,48 @@ pub(crate) fn core_stall(microseconds: usize) -> Result<(), EfiError> {
     let Some(metronome_ptr) = METRONOME_ARCH_PTR.get() else {
         return Err(EfiError::NotReady); //technically this should be NOT_AVAILABLE_YET.
     };
-    // SAFETY: metronome_ptr is guaranteed to be a valid pointer to the metronome protocol if it is Some.
-    let metronome = unsafe { metronome_ptr.as_mut().expect("Metronome pointer should not be null.") };
-    let ticks_100ns: u128 = (microseconds as u128) * 10;
-    let mut ticks = ticks_100ns.div_ceil(u128::from(metronome.tick_period));
-    while ticks > u128::from(u32::MAX) {
-        let status = (metronome.wait_for_tick)(metronome_ptr, u32::MAX);
-        if status.is_error() {
-            log::warn!("metronome.wait_for_tick returned unexpected error {status}");
-        }
-        ticks -= u128::from(u32::MAX);
+    // SAFETY: The installed architectural protocol is retained for Boot Services.
+    // Its period and callback are immutable; a shared borrow permits reentrant Stall.
+    let metronome = unsafe { metronome_ptr.as_ref() }.ok_or(EfiError::DeviceError)?;
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    // Hard IRQs only accumulate time on RV64. Bound hardware waits to 10 ms so
+    // RestoreTPL can deliver deferred timer work on the caller's normal stack.
+    let chunk_ticks = if metronome.tick_period == 0 { 1 } else { 100_000 / metronome.tick_period }.max(1);
+    #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+    let chunk_ticks = u32::MAX;
+    stall_ticks(
+        microseconds,
+        metronome.tick_period,
+        chunk_ticks,
+        |ticks| EfiError::status_to_result((metronome.wait_for_tick)(metronome_ptr, ticks)),
+        || {
+            #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+            {
+                // Preserve the caller's TPL, including HIGH_LEVEL. Never deliver a
+                // notification at or below it, or invoke callbacks on the Trap stack.
+                let previous = crate::events::raise_tpl(efi::TPL_HIGH_LEVEL);
+                crate::events::restore_tpl(previous);
+            }
+        },
+    )
+}
+
+fn stall_ticks(
+    microseconds: usize,
+    tick_period: u32,
+    chunk_ticks: u32,
+    mut wait: impl FnMut(u32) -> Result<(), EfiError>,
+    mut checkpoint: impl FnMut(),
+) -> Result<(), EfiError> {
+    if tick_period == 0 || chunk_ticks == 0 {
+        return Err(EfiError::DeviceError);
     }
-    if ticks != 0 {
-        let status = (metronome.wait_for_tick)(metronome_ptr, ticks as u32);
-        if status.is_error() {
-            log::warn!("metronome.wait_for_tick returned unexpected error {status}");
-        }
+    let mut ticks = ((microseconds as u128) * 10).div_ceil(u128::from(tick_period));
+    while ticks != 0 {
+        let chunk = ticks.min(u128::from(chunk_ticks)) as u32;
+        wait(chunk)?;
+        ticks -= u128::from(chunk);
+        checkpoint();
     }
     Ok(())
 }
@@ -201,6 +227,15 @@ extern "efiapi" fn watchdog_arch_available(event: efi::Event, _context: *mut c_v
     }
 }
 
+// Publish Once only after the existing synchronous TPL dispatcher has returned.
+// Completion is checked separately, including deferred signals and active callbacks.
+pub(crate) fn signal_before_exit_boot_services(once: &Once<()>) {
+    once.call_once(|| {
+        EVENT_DB.signal_group(PRE_EBS_GUID.into_inner());
+        EVENT_DB.signal_group(efi::EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES);
+    });
+}
+
 /// Terminates all boot services.
 ///
 /// # Safety Considerations
@@ -214,27 +249,50 @@ extern "efiapi" fn watchdog_arch_available(event: efi::Event, _context: *mut c_v
 pub extern "efiapi" fn exit_boot_services(_handle: efi::Handle, map_key: usize) -> efi::Status {
     static EXIT_BOOT_SERVICES_CALLED: Once<()> = Once::new();
 
-    log::info!("EBS initiated.");
-    // Pre-exit boot services and before exit boot services are only signaled once
-    if !EXIT_BOOT_SERVICES_CALLED.is_completed() {
-        EVENT_DB.signal_group(PRE_EBS_GUID.into_inner());
-
-        // Signal the event group before exit boot services
-        EVENT_DB.signal_group(efi::EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES);
-
-        EXIT_BOOT_SERVICES_CALLED.call_once(|| ());
+    if let Err(error) = crate::events::require_ebs_context() {
+        return error.into();
     }
 
-    // Disable the timer
+    log::info!("EBS initiated.");
+    signal_before_exit_boot_services(&EXIT_BOOT_SERVICES_CALLED);
+    if let Err(error) = crate::events::require_ebs_notifications_complete() {
+        return error.into();
+    }
+
+    // Disable the timer before taking the memory-space lock. A failed stop is a retryable
+    // ExitBootServices failure; do not proceed as though the interrupt source were quiescent.
     match PROTOCOL_DB.locate_protocol(protocol::timer::PROTOCOL_GUID.into_inner()) {
         Ok(timer_arch_ptr) => {
             let timer_arch_ptr = timer_arch_ptr.cast::<protocol::timer::TimerProtocol>();
             // SAFETY: timer_arch_ptr comes from locate_protocol and is considered valid based on the successful
             // return status from locate_protocol.
             let timer_arch = unsafe { &*(timer_arch_ptr) };
-            (timer_arch.set_timer_period)(timer_arch_ptr, 0);
+            let status = (timer_arch.set_timer_period)(timer_arch_ptr, 0);
+            if status.is_error() {
+                log::error!("Unable to stop timer before ExitBootServices: {status}");
+                EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
+                return status;
+            }
         }
-        Err(err) => log::error!("Unable to locate timer arch: {err}"),
+        Err(err) => {
+            log::error!("Unable to locate timer arch before ExitBootServices: {err}");
+            EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
+            return err.into();
+        }
+    }
+
+    // Timer stop may itself release TPL guards and dispatch deferred work.
+    if let Err(error) = crate::events::require_ebs_notifications_complete() {
+        EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
+        return error.into();
+    }
+
+    // Reject incompatible runtime images before irreversible EXIT notification. The callback
+    // repeats this read-only check under the image lock; successful validation changes no MapKey.
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    if let Err(error) = crate::pi_dispatcher::runtime_protection::precheck() {
+        EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
+        return error.into();
     }
 
     // Lock the memory space to prevent edits to the memory map after this point.
@@ -250,6 +308,17 @@ pub extern "efiapi" fn exit_boot_services(_handle: efi::Handle, map_key: usize) 
             EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
             return err.into();
         }
+    }
+
+    // RV64 cannot commit until the still-active firmware page tables and caller ImageStack
+    // have real transfer owners and an independently retained Runtime execution contract.
+    // Keep stale-key validation above unchanged. No EXIT event or System Table mutation may
+    // make a missing handoff proof look like successful retirement.
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    if let Err(error) = patina_internal_cpu::interrupts::rv64_platform::require_handoff_ready() {
+        GCD.unlock_memory_space();
+        EVENT_DB.signal_group(EXIT_BOOT_SERVICES_FAILED_EVENT_GROUP_GUID.into_inner());
+        return error.into();
     }
 
     // Signal Exit Boot Services
@@ -273,12 +342,63 @@ pub extern "efiapi" fn exit_boot_services(_handle: efi::Handle, map_key: usize) 
         Err(err) => log::error!("Unable to locate status code runtime protocol: {err}"),
     }
 
-    // Disable CPU interrupts
+    // Resolve every ordinary lock/protocol/TPL operation before closing RV64 admission.
+    // EXIT has already been signaled: all failures below are irreversible and must fail-stop.
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    let (mut committed_system_table, runtime_finalization, runtime_arch) = {
+        use crate::systemtables::EfiSystemTable;
+        use patina_internal_cpu::interrupts::rv64_platform::ebs_fail_stop;
+        let table = {
+            let mut guard = match SYSTEM_TABLE.try_lock() {
+                Some(table) => table,
+                None => ebs_fail_stop(),
+            };
+            let Some(system_table) = guard.as_mut() else { ebs_fail_stop() };
+            // SAFETY: This view owns no new allocation. The single-hart EBS coordinator is
+            // the exclusive table writer after preparation; no further table access occurs
+            // before the commit, and the original storage remains resident.
+            unsafe { EfiSystemTable::from_raw_pointer(system_table.as_mut_ptr()) }
+        };
+        let finalization = match crate::runtime::prepare_runtime_finalization() {
+            Ok(prepared) => prepared,
+            Err(_) => ebs_fail_stop(),
+        };
+        let runtime_arch = PROTOCOL_DB.locate_protocol(protocol::runtime::PROTOCOL_GUID.into_inner()).ok();
+        (table, finalization, runtime_arch)
+    };
+
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    if crate::events::require_ebs_notifications_complete().is_err() {
+        patina_internal_cpu::interrupts::rv64_platform::ebs_fail_stop();
+    }
+
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    if terminate_memory_map(map_key).is_err() {
+        patina_internal_cpu::interrupts::rv64_platform::ebs_fail_stop();
+    }
+
+    // Disable CPU interrupts while ordinary SDK access is still legal. TPL guard destructors above
+    // have finished; the restricted tail will revalidate and mask without acquiring a BootGuard.
     interrupts::disable_interrupts();
+
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    let commit_permit = {
+        use patina_internal_cpu::interrupts::rv64_platform::{begin_ebs_commit, ebs_fail_stop};
+        // No logger, ordinary lock, allocator, event, TPL guard or protocol dispatch may run below.
+        // SAFETY: The unchanged real readiness gate passed above. Sources were stopped, callbacks
+        // drained, final MapKey checked under freeze and all active execution resources retained.
+        let permit = match unsafe { begin_ebs_commit() } {
+            Ok(permit) => permit,
+            Err(_) => ebs_fail_stop(),
+        };
+        permit.disable_interrupts();
+        permit
+    };
 
     // Clear non-runtime services from the EFI System Table
     // SAFETY: the required invariant is that this must only be after the exit_boot_services handler is invoked.
     // This is the exit_boot_services handler, so the invariant is upheld.
+    #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
     unsafe {
         SYSTEM_TABLE
             .lock()
@@ -286,19 +406,40 @@ pub extern "efiapi" fn exit_boot_services(_handle: efi::Handle, map_key: usize) 
             .expect("The System Table pointer is null. This is invalid.")
             .clear_boot_time_services();
     }
-    match PROTOCOL_DB.locate_protocol(protocol::runtime::PROTOCOL_GUID.into_inner()) {
-        Ok(rt_arch_ptr) => {
+    // SAFETY: Prepared from the same live table exclusively for this EBS tail; no allocation,
+    // callback or lock occurs in the existing clear/checksum implementation.
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    unsafe {
+        committed_system_table.clear_boot_time_services()
+    };
+
+    #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+    let runtime_arch = PROTOCOL_DB.locate_protocol(protocol::runtime::PROTOCOL_GUID.into_inner()).ok();
+    match runtime_arch {
+        Some(rt_arch_ptr) => {
             let rt_arch_ptr = rt_arch_ptr.cast::<protocol::runtime::RuntimeProtocol>();
             // SAFETY: rt_arch_ptr comes from locate_protocol and is considered valid based on the successful
             // return status from locate_protocol.
             let rt_arch_protocol = unsafe { &mut *(rt_arch_ptr) };
             rt_arch_protocol.at_runtime.store(true, Ordering::SeqCst);
         }
-        Err(err) => log::error!("Unable to locate runtime architectural protocol: {err}"),
+        None => {
+            #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+            log::error!("Unable to locate runtime architectural protocol");
+        }
     }
 
-    crate::runtime::finalize_runtime_support();
-    log::info!("EBS completed successfully.");
+    #[cfg(not(all(target_arch = "riscv64", target_os = "uefi")))]
+    {
+        crate::runtime::finalize_runtime_support();
+        log::info!("EBS completed successfully.");
+    }
+    #[cfg(all(target_arch = "riscv64", target_os = "uefi"))]
+    {
+        // SAFETY: No callback or protocol mutation occurs after the captured, retained view.
+        unsafe { runtime_finalization.commit() };
+        commit_permit.finish();
+    }
 
     efi::Status::SUCCESS
 }
@@ -620,14 +761,93 @@ mod tests {
 
     #[test]
     fn test_misc_exit_boot_services() {
-        with_locked_state(|st| {
-            let valid_map_key: usize = 0x2000;
-            init_misc_boot_services_support(st);
-            // Call exit_boot_services with a valid map_key
-            let handle: efi::Handle = 0x1000 as efi::Handle; // Example handle
-            // SAFETY: The unsafe block is required because r-efi declares exit_boot_services as an
-            // unsafe extern "efiapi" function pointer. The Patina implementation is fully safe.
-            let _status = unsafe { (st.boot_services().get().exit_boot_services)(handle, valid_map_key) };
-        });
+        test_support::with_clean_global_lock(|| {
+            // SAFETY: Test global lock excludes other GCD/protocol database users.
+            unsafe {
+                test_support::init_test_gcd(None);
+                test_support::init_test_protocol_db();
+            }
+            systemtables::init_system_table(patina::UefiSpecVersion::V2_11);
+            let exit = {
+                let mut table = SYSTEM_TABLE.lock();
+                let st = table.as_mut().unwrap();
+                init_misc_boot_services_support(st);
+                st.boot_services().get().exit_boot_services
+            };
+            // A real loader calls outside the SystemTable lock at TPL_APPLICATION.
+            // SAFETY: Neither argument is dereferenced by this entry.
+            let status = unsafe { exit(0x1000 as efi::Handle, 0x2000) };
+            assert_eq!(status, efi::Status::NOT_FOUND);
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+    #[test]
+    fn stall_rounds_up_and_checks_between_bounded_waits() {
+        let mut waits = alloc::vec::Vec::new();
+        let mut checkpoints = 0;
+        assert_eq!(
+            stall_ticks(
+                25,
+                30,
+                3,
+                |n| {
+                    waits.push(n);
+                    Ok(())
+                },
+                || checkpoints += 1
+            ),
+            Ok(())
+        );
+        assert_eq!(waits, [3, 3, 3]);
+        assert_eq!(checkpoints, 3);
+        assert_eq!(stall_ticks(0, 1, 1, |_| panic!("zero delay waited"), || panic!("zero delay checkpoint")), Ok(()));
+    }
+    #[test]
+    fn stall_rejects_zero_period_and_preserves_provider_error() {
+        assert_eq!(stall_ticks(1, 0, 1, |_| panic!("invalid provider called"), || {}), Err(EfiError::DeviceError));
+        let mut calls = 0;
+        let mut checkpoints = 0;
+        assert_eq!(
+            stall_ticks(
+                10,
+                1,
+                10,
+                |_| {
+                    calls += 1;
+                    if calls == 2 { Err(EfiError::Timeout) } else { Ok(()) }
+                },
+                || checkpoints += 1
+            ),
+            Err(EfiError::Timeout)
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(checkpoints, 1);
+    }
+    #[test]
+    fn stall_does_not_truncate_large_tick_counts() {
+        let mut sum = 0u128;
+        let mut calls = 0;
+        let us = u32::MAX as usize;
+        assert_eq!(
+            stall_ticks(
+                us,
+                1,
+                u32::MAX,
+                |n| {
+                    sum += u128::from(n);
+                    calls += 1;
+                    Ok(())
+                },
+                || {}
+            ),
+            Ok(())
+        );
+        assert_eq!(sum, us as u128 * 10);
+        assert_eq!(calls, 10);
     }
 }

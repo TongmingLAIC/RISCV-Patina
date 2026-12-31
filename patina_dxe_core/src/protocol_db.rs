@@ -879,6 +879,11 @@ impl SpinLockedProtocolDb {
         self.lock().register_protocol_notify(protocol, event)
     }
 
+    /// Removes every protocol notification registration associated with an event.
+    pub fn unregister_protocol_notify_event(&self, event: efi::Event) {
+        self.lock().unregister_protocol_notify_event(event);
+    }
+
     /// De-registers a list of previously installed protocol notifies.
     ///
     /// This can be used by the caller to remove previously registered event notifications.
@@ -2144,6 +2149,101 @@ mod tests {
             for child in [child1, child2, child3] {
                 assert!(child_list.contains(&child));
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod close_registration_tests {
+    use super::*;
+    use crate::uefi_services::CoreEventServices;
+    use crate::{
+        events::{self, EVENT_DB},
+        protocols::PROTOCOL_DB,
+        test_support,
+    };
+    use alloc::boxed::Box;
+    use core::{
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use patina::component::service::uefi_services::event::{EventServices, Tpl};
+
+    const GUID_A: efi::Guid = efi::Guid::from_bytes(&[0xa1; 16]);
+    const GUID_B: efi::Guid = efi::Guid::from_bytes(&[0xb2; 16]);
+    static REMAINING: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count(event: efi::Event) -> usize {
+        PROTOCOL_DB.lock().notifications.values().flatten().filter(|n| n.event == event).count()
+    }
+    extern "efiapi" fn notify(_: efi::Event, _: *mut c_void) {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    extern "efiapi" fn close_self(event: efi::Event, _: *mut c_void) {
+        let status = events::close_event(event);
+        REMAINING.store(if status == efi::Status::SUCCESS { count(event) } else { usize::MAX }, Ordering::SeqCst);
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    fn run(f: impl Fn() + std::panic::RefUnwindSafe) {
+        test_support::with_clean_global_lock(|| {
+            CALLS.store(0, Ordering::SeqCst);
+            f();
+        })
+        .unwrap();
+    }
+    fn create(callback: efi::EventNotify) -> efi::Event {
+        EVENT_DB.create_event(efi::EVT_NOTIFY_SIGNAL, efi::TPL_NOTIFY, Some(callback), None, None).unwrap()
+    }
+
+    #[test]
+    fn test_raw_close_removes_all_registrations_and_preserves_live_event() {
+        run(|| {
+            let closed = create(notify);
+            let live = create(notify);
+            for guid in [GUID_A, GUID_A, GUID_B] {
+                PROTOCOL_DB.register_protocol_notify(guid, closed).unwrap();
+            }
+            PROTOCOL_DB.register_protocol_notify(GUID_A, live).unwrap();
+            assert_eq!(count(closed), 3);
+            assert_eq!(events::close_event(closed), efi::Status::SUCCESS);
+            assert_eq!(count(closed), 0);
+            assert_eq!(count(live), 1);
+            let (_, notifications) = PROTOCOL_DB.install_protocol_interface(None, GUID_A, ptr::null_mut()).unwrap();
+            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications[0].event, live);
+            assert_eq!(events::signal_event(live), efi::Status::SUCCESS);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(events::close_event(closed), efi::Status::INVALID_PARAMETER);
+            assert_eq!(count(live), 1);
+            assert_eq!(events::close_event(live), efi::Status::SUCCESS);
+            assert_eq!(count(live), 0);
+        });
+    }
+
+    #[test]
+    fn test_raw_self_close_removes_registration_before_callback_return() {
+        run(|| {
+            let event = create(close_self);
+            PROTOCOL_DB.register_protocol_notify(GUID_A, event).unwrap();
+            assert_eq!(events::signal_event(event), efi::Status::SUCCESS);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(REMAINING.load(Ordering::SeqCst), 0);
+            assert_eq!(count(event), 0);
+            let (_, notifications) = PROTOCOL_DB.install_protocol_interface(None, GUID_A, ptr::null_mut()).unwrap();
+            assert!(notifications.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_native_close_removes_registration() {
+        run(|| {
+            let event = CoreEventServices.create_event(Tpl::Callback, Box::new(|_| {})).unwrap();
+            let raw = event.as_raw();
+            PROTOCOL_DB.register_protocol_notify(GUID_A, raw).unwrap();
+            assert_eq!(count(raw), 1);
+            assert_eq!(CoreEventServices.close_event(event), Ok(()));
+            assert_eq!(count(raw), 0);
         });
     }
 }

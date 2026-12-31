@@ -10,7 +10,7 @@
 /// Architecture independent public C EFI CPU Architectural Protocol definition.
 use crate::{dxe_services, protocols::PROTOCOL_DB};
 use alloc::boxed::Box;
-use core::ffi::c_void;
+use core::{ffi::c_void, num::NonZeroU32};
 use patina::standard::efi;
 use patina::{
     arch,
@@ -102,24 +102,49 @@ extern "efiapi" fn flush_data_cache(
 }
 
 extern "efiapi" fn enable_interrupt(this: *const CpuArchProtocol) -> efi::Status {
-    arch::enable_interrupts();
-
-    efi::Status::SUCCESS
+    if this.is_null() {
+        return efi::Status::INVALID_PARAMETER;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        arch::riscv64_services::global::enable_interrupts().map_or_else(Into::into, |()| efi::Status::SUCCESS)
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        arch::enable_interrupts();
+        efi::Status::SUCCESS
+    }
 }
 
 extern "efiapi" fn disable_interrupt(this: *const CpuArchProtocol) -> efi::Status {
-    arch::disable_interrupts();
-
-    efi::Status::SUCCESS
+    if this.is_null() {
+        return efi::Status::INVALID_PARAMETER;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        arch::riscv64_services::global::disable_interrupts().map_or_else(Into::into, |()| efi::Status::SUCCESS)
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        arch::disable_interrupts();
+        efi::Status::SUCCESS
+    }
 }
 
 extern "efiapi" fn get_interrupt_state(this: *const CpuArchProtocol, state: *mut bool) -> efi::Status {
-    if state.is_null() {
+    if this.is_null() || state.is_null() {
         return efi::Status::INVALID_PARAMETER;
     }
+    #[cfg(target_arch = "riscv64")]
+    let enabled = match arch::riscv64_services::global::interrupts_enabled() {
+        Ok(enabled) => enabled,
+        Err(error) => return error.into(),
+    };
+    #[cfg(not(target_arch = "riscv64"))]
+    let enabled = arch::interrupts_enabled();
     // SAFETY: caller must ensure that state is a valid pointer. It is null-checked above.
     unsafe {
-        state.write_unaligned(arch::interrupts_enabled());
+        state.write_unaligned(enabled);
     }
     efi::Status::SUCCESS
 }
@@ -166,7 +191,10 @@ fn get_cpu_timer_value(timer_index: u32) -> Result<(u64, u64)> {
         return Err(EfiError::InvalidParameter);
     }
 
-    let value = patina::arch::get_timer_value();
+    #[cfg(target_arch = "riscv64")]
+    let value = arch::riscv64_services::global::timer_value()?;
+    #[cfg(not(target_arch = "riscv64"))]
+    let value = arch::get_timer_value();
 
     let cached = TIMER_PERIOD.load(Ordering::Relaxed);
     if cached != 0 {
@@ -177,7 +205,11 @@ fn get_cpu_timer_value(timer_index: u32) -> Result<(u64, u64)> {
     // The timer period is the number of 100 ns units that elapse per counter tick, computed from
     // the counter frequency in Hz (100 ns units per tick = 10^7 / frequency). If the frequency
     // cannot be determined, the period is reported as zero.
-    let period = match patina::arch::get_timer_frequency() {
+    #[cfg(target_arch = "riscv64")]
+    let frequency = arch::riscv64_services::global::timer_frequency()?;
+    #[cfg(not(target_arch = "riscv64"))]
+    let frequency = arch::get_timer_frequency();
+    let period = match frequency {
         Some(frequency) => 10_000_000 / frequency.get(),
         None => 0,
     };
@@ -219,14 +251,25 @@ extern "efiapi" fn set_memory_attributes(
     length: u64,
     attributes: u64,
 ) -> efi::Status {
-    match dxe_services::core_set_memory_space_attributes(base_address, length, attributes) {
-        Ok(()) => efi::Status::SUCCESS,
-        Err(status) => status.into(),
+    #[cfg(target_arch = "riscv64")]
+    {
+        if _this.is_null() {
+            return efi::Status::INVALID_PARAMETER;
+        }
+        // Bare-mode metadata updates do not establish hardware memory protection.
+        efi::Status::UNSUPPORTED
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        match dxe_services::core_set_memory_space_attributes(base_address, length, attributes) {
+            Ok(()) => efi::Status::SUCCESS,
+            Err(status) => status.into(),
+        }
     }
 }
 
 impl EfiCpuArchProtocolImpl {
-    fn new(interrupt_manager: Service<dyn InterruptManager>) -> Self {
+    fn new(interrupt_manager: Service<dyn InterruptManager>, dma_buffer_alignment: NonZeroU32) -> Self {
         Self {
             protocol: CpuArchProtocol {
                 flush_data_cache,
@@ -238,7 +281,7 @@ impl EfiCpuArchProtocolImpl {
                 get_timer_value,
                 set_memory_attributes,
                 number_of_timers: 0,
-                dma_buffer_alignment: patina::arch::cache_writeback_granule(),
+                dma_buffer_alignment: dma_buffer_alignment.get(),
             },
 
             // private data
@@ -259,7 +302,19 @@ impl CpuArchProtocolInstaller {
         interrupt_manager: Service<dyn InterruptManager>,
         protocols: Service<dyn ProtocolServices>,
     ) -> Result<()> {
-        let protocol = EfiCpuArchProtocolImpl::new(interrupt_manager);
+        Self::install_with_cache_granule(interrupt_manager, protocols, arch::try_cache_writeback_granule())
+    }
+}
+
+impl CpuArchProtocolInstaller {
+    // Keep capability failure before allocation or publication of either protocol.
+    fn install_with_cache_granule(
+        interrupt_manager: Service<dyn InterruptManager>,
+        protocols: Service<dyn ProtocolServices>,
+        dma_buffer_alignment: Result<NonZeroU32>,
+    ) -> Result<()> {
+        let dma_buffer_alignment = dma_buffer_alignment?;
+        let protocol = EfiCpuArchProtocolImpl::new(interrupt_manager, dma_buffer_alignment);
 
         let handle = protocols
             .install_protocol(None, Box::new(protocol))
@@ -304,10 +359,78 @@ mod tests {
     }
 
     #[test]
+    fn missing_cache_capability_does_not_publish_protocols() {
+        use patina::component::service::uefi_services::protocol::MockProtocolServices;
+        for granule in [arch::riscv64_services::cache_writeback_granule(), Err(EfiError::NotReady)] {
+            let mut protocols = MockProtocolServices::new();
+            protocols.expect_install_interface().times(0);
+            let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
+            let expected = granule.unwrap_err();
+            assert_eq!(
+                CpuArchProtocolInstaller::install_with_cache_granule(im, Service::mock(Box::new(protocols)), granule),
+                Err(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn valid_cache_alignment_is_preserved_before_publication() {
+        use patina::component::service::uefi_services::protocol::{MockProtocolServices, ProtocolError};
+        let expected = arch::try_cache_writeback_granule().unwrap();
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_install_interface().times(1).returning(move |handle, guid, ptr| {
+            assert!(handle.is_none());
+            assert_eq!(guid, PROTOCOL_GUID);
+            // SAFETY: The actual installer owns the live boxed implementation during this call.
+            let protocol = unsafe { &*ptr.as_raw().cast::<EfiCpuArchProtocolImpl>() };
+            assert_eq!(protocol.protocol.dma_buffer_alignment, expected.get());
+            Err(ProtocolError::InvalidParameter)
+        });
+        let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
+        assert_eq!(
+            CpuArchProtocolInstaller::install_with_cache_granule(im, Service::mock(Box::new(protocols)), Ok(expected)),
+            Err(EfiError::InvalidParameter)
+        );
+    }
+
+    #[test]
+    fn valid_cache_capability_allows_component_entry_point() {
+        use core::ptr::NonNull;
+        use patina::component::service::uefi_services::{handle::Handle, protocol::MockProtocolServices};
+        fn handle() -> Handle {
+            Handle::from_raw(NonNull::<c_void>::dangling().as_ptr()).unwrap()
+        }
+        let mut protocols = MockProtocolServices::new();
+        let mut sequence = mockall::Sequence::new();
+        protocols.expect_install_interface().times(1).in_sequence(&mut sequence).returning(move |input, guid, _| {
+            assert!(input.is_none());
+            assert_eq!(guid, PROTOCOL_GUID);
+            Ok(handle())
+        });
+        // Unit tests also install the existing optional aliased memory mapping protocol.
+        protocols.expect_install_interface().times(1).in_sequence(&mut sequence).returning(move |input, guid, _| {
+            assert_eq!(input, Some(handle()));
+            assert_ne!(guid, PROTOCOL_GUID);
+            Ok(handle())
+        });
+        let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
+        assert_eq!(CpuArchProtocolInstaller.entry_point(im, Service::mock(Box::new(protocols))), Ok(()));
+    }
+
+    #[test]
+    fn test_interrupt_entrypoints_reject_null_before_arch_access() {
+        assert_eq!(enable_interrupt(core::ptr::null()), efi::Status::INVALID_PARAMETER);
+        assert_eq!(disable_interrupt(core::ptr::null()), efi::Status::INVALID_PARAMETER);
+        let mut state = true;
+        assert_eq!(get_interrupt_state(core::ptr::null(), &raw mut state), efi::Status::INVALID_PARAMETER);
+        assert!(state);
+    }
+
+    #[test]
     fn test_enable_interrupt() {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let status = enable_interrupt(&raw const protocol.protocol);
             assert_eq!(status, efi::Status::SUCCESS);
@@ -318,7 +441,7 @@ mod tests {
     fn test_disable_interrupt() {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let status = disable_interrupt(&raw const protocol.protocol);
             assert_eq!(status, efi::Status::SUCCESS);
@@ -329,7 +452,7 @@ mod tests {
     fn test_get_interrupt_state() {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let mut state = false;
             let status = get_interrupt_state(&raw const protocol.protocol, &raw mut state);
@@ -349,7 +472,7 @@ mod tests {
                 .returning(|_, _| Ok(()));
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(interrupt_manager));
 
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let status = register_interrupt_handler(&raw const protocol.protocol, 0, mock_interrupt_handler);
             assert_eq!(status, efi::Status::SUCCESS);
@@ -365,7 +488,7 @@ mod tests {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
 
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let mut timer_value: u64 = 0;
             let mut timer_period: u64 = 0;
@@ -455,7 +578,7 @@ mod tests {
     fn test_get_impl_ref_returns_some_for_valid_pointer() {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
-            let protocol = EfiCpuArchProtocolImpl::new(im);
+            let protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let this = &raw const protocol.protocol;
             let impl_ref = get_impl_ref(this).expect("non-null pointer should yield Some");
@@ -472,7 +595,7 @@ mod tests {
     fn test_get_impl_ref_mut_returns_some_for_valid_pointer() {
         with_locked_state(|| {
             let im: Service<dyn InterruptManager> = Service::mock(Box::new(MockInterruptManager::new()));
-            let mut protocol = EfiCpuArchProtocolImpl::new(im);
+            let mut protocol = EfiCpuArchProtocolImpl::new(im, arch::try_cache_writeback_granule().unwrap());
 
             let this = &raw mut protocol.protocol;
             let impl_ref = get_impl_ref_mut(this).expect("non-null pointer should yield Some");
